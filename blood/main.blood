@@ -1,0 +1,470 @@
+namespace velvet
+
+priv const CLI_HELP: str = """
+usage: velvetmp3 [options] IN [OUT.mp3]
+       velvetmp3 [options] -o FOLDER IN...
+
+  IN is a WAV, AIFF or FLAC file, or - for standard input. OUT.mp3 may be - for standard output; without it the
+  name follows from IN.
+
+  -V QUALITY   constant quality, 0 (best) to 9.999 (smallest), with sizes like those of LAME; default: 2
+  -b KBPS      constant bitrate: 32 40 48 56 64 80 96 112 128 160 192 224 256 320
+  -a KBPS      average bitrate, 32 to 320
+  -r HZ        sample rate of the output: 32000 44100 48000; default: that of the input where possible
+  -m           mix stereo down to mono
+  -t THREADS   default: all processor cores
+  --live       delay the output by about one second instead of six, at a small loss in quality
+  -o FOLDER    encode any number of files into a folder, one per processor core at a time
+  -v           show statistics
+  -q           show nothing but errors
+
+  --title --artist --album --year --track --genre --comment TEXT, --cover IMAGE (JPEG or PNG)
+  --chapters FILE   one chapter per line, as in: 1:02:03.5 Title <https://example.com>
+                    (the link is optional)
+"""
+
+priv struct CliError { reason: str }
+priv struct CliOptions {
+    settings: Settings = Settings {}
+    mono: bool = false
+    verbose: bool = false
+    quiet: bool = false
+    tag: Tag = Tag {}
+}
+
+priv fn chapter_time(s: str) -> u32 fails { CliError } {
+    let parts = s.split(":")
+    let invalid = CliError { reason: "invalid chapter time $s" }
+    if parts.is_empty() || parts.len() > 3 { fail invalid }
+    let minutes: f64 = 0.0
+    let seconds: f64 = 0.0
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { fail invalid }
+        for j in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(j)) && !(i + 1 == parts.len() && part.byte(j) == 46) {
+                fail invalid
+            }
+        }
+        let value = std.num.parse_f64(part) ?? fail invalid
+        if i + 1 == parts.len() { seconds = value } else { minutes = minutes * 60.0 + value }
+    }
+    let ms = minutes * 60000.0 + seconds * 1000.0
+    if ms >= 4294967295.0 { fail invalid }
+    ms.round().to_u32()
+}
+
+priv fn is_chapter_link(s: str) -> bool {
+    let colon = s.find(":") ?? return false
+    if colon == 0 || colon + 1 == s.len() || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..colon {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 43 && b != 45 && b != 46 { return false }
+    }
+    for c in s.chars() { if std.text.is_whitespace(c) { return false } }
+    true
+}
+
+priv fn read_chapters(text: str, mut tag: Tag) fails { CliError, TagError } {
+    let start: u64 = 0
+    while text[start..text.len()].starts_with("\u{feff}") { start += 3 }
+    for raw in text[start..text.len()].lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let pos = line.len()
+        for (at, c) in line.char_indices() {
+            if std.text.is_whitespace(c) { pos = at; break }
+        }
+        let ms = chapter_time(line[0..pos])?
+        let title = line[pos..line.len()].trim()
+        let link: Option<str> = .None
+        if title.ends_with(">") {
+            let open = title.rfind("<") ?? title.len()
+            if open < title.len() && is_chapter_link(title[open+1..title.len()-1]) {
+                link = .Some(title[open+1..title.len()-1].clone())
+                title = title[0..open].trim()
+            }
+        }
+        tag.chapter(Chapter { start_ms: ms, title: move title, link: move link })?
+    }
+}
+
+priv fn cli_number(s: str) -> u32 fails { CliError } {
+    let n = std.num.parse_u64(s) ?? fail CliError { reason: "not a valid number: $s" }
+    if n > 0xffffffff { fail CliError { reason: "not a valid number: $s" } }
+    n.to_u32()
+}
+
+priv fn set_option(mut o: CliOptions, option: str, value: str) fails { CliError, TagError } {
+    match option {
+        "-a" => {
+            let n = cli_number(value)?
+            if n < 32 || n > 320 { fail CliError { reason: "the average bitrate of -a goes from 32 to 320 kbps" } }
+            o.settings.mode = .Abr(n)
+        },
+        "-b" => o.settings.mode = .Cbr(cli_number(value)?),
+        "-V" => {
+            let quality = std.num.parse_f64(value) ?? fail CliError { reason: "not a valid number: $value" }
+            o.settings.mode = .Vbr(quality.to_f32())
+        },
+        "-t" => o.settings.threads = std.num.parse_u64(value) ?? fail CliError { reason: "not a valid number: $value" },
+        "-r" => o.settings.output_rate = .Some(cli_number(value)?),
+        "--title" => o.tag.text("TIT2", value)?,
+        "--artist" => o.tag.text("TPE1", value)?,
+        "--album" => o.tag.text("TALB", value)?,
+        "--year" => o.tag.text("TYER", value)?,
+        "--track" => o.tag.text("TRCK", value)?,
+        "--genre" => o.tag.text("TCON", value)?,
+        "--comment" => o.tag.text("COMM", value)?,
+        _ => fail CliError { reason: "unknown option $option" },
+    }
+}
+
+priv fn output_is_audio(path: std.path.OsPath, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size < 4 { return false }
+    let fd = std.sys.Fs.open_os(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.sys.Fs.read_exact_at(fd, 0, 4)?
+    is_wave_signature(b) ||
+        std.slice.eq(b, b"FORM") || std.slice.eq(b, b"fLaC")
+}
+
+// Check every batch destination before creating anything. Compare file
+// identities to catch hard links and different paths to the same input.
+priv fn guard_output(path: std.path.OsPath, inputs: [std.path.OsPath]) needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if path.is_dash() { return }
+    let name = path.display_safe()
+    let refused = CliError { reason: "$name would be overwritten with an MP3 file" }
+    if path.extension() is .Some(ext) {
+        let kind = std.text.ascii_lower_str(std.bytes.to_str(ext) ?? "")
+        match kind {
+            "wav" | "wave" | "rf64" | "bw64" | "aif" | "aiff" | "aifc" | "flac" => fail refused,
+            _ => {},
+        }
+    }
+    if !std.sys.Fs.exists_os(path)? { return }
+    let st = std.sys.Fs.stat_follow_os(path)?
+    for input in inputs {
+        if input.is_dash() { continue }
+        if path.eq_bytes(input.view_of()) { fail refused }
+        let other: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(input)
+        if other is .Some(stat) {
+            if st.file_id().is_some() && st.file_id() == stat.file_id() { fail refused }
+        }
+    }
+    if st.kind is .File && output_is_audio(path, st.len)? { fail refused }
+}
+
+priv fn output_target(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if !path.is_dash() && std.sys.Fs.exists_os(path)? {
+        let st = std.sys.Fs.stat_os(path)?
+        if st.kind is .Symlink {
+            let link = path.to_str() ?? fail CliError { reason: "cannot resolve a symbolic link with this name" }
+            return std.path.OsPath.from_str(std.sys.Fs.resolve(link)?)
+        }
+    }
+    path.clone()
+}
+
+priv fn save_audio(path: std.path.OsPath, header: [u8], mp3: [u8], regular: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path.is_dash() {
+        std.sys.Stdio.write_out(header)?
+        std.sys.Stdio.write_out(mp3)?
+        return
+    }
+    if !regular {
+        let fd = std.sys.Fs.open_os(path, .WriteOnly)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, header)?
+        std.sys.Fs.write_all(fd, mp3)?
+        return
+    }
+    let mode: u32 = 0o666
+    if std.sys.Fs.exists_os(path)? {
+        let st = std.sys.Fs.stat_os(path)?
+        mode = st.mode.to_u32() & 0o777
+        let old = std.sys.Fs.open_os(path, .WriteOnlyNoFollow)?
+        std.sys.Fs.close(move old)?
+    }
+    let file = std.sys.AtomicFile.create_os(path, mode)?
+    file.write_all(header) catch { e => {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    } }
+    file.write_all(mp3) catch { e => {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    } }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn load_audio(input: std.path.OsPath, mono: bool, move prefix: std.bytes.Bytes) -> Audio
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, AudioError } {
+    let bytes = if input.is_dash() {
+        while std.sys.Stdio.read_in(mut prefix)? != 0 {}
+        std.bytes.Bytes.into_vec(move prefix)
+    } else { std.sys.Fs.read_os(input)? }
+    read_audio(bytes, mono)?
+}
+
+priv fn show_stats(output: str, rate: u32, samples: u64, bytes: u64, timer: std.time.Timer)
+    needs { std.sys.Stdio, std.sys.Clock } {
+    let seconds = samples.to_f64() / rate.to_f64()
+    let speed = (seconds * 1e9 / std.num.max(1u64, timer.elapsed_ns()).to_f64()).round().to_u64()
+    std.sys.Stdio.eprintln("$output: $samples samples at $rate Hz, $bytes bytes, ${speed}x real time")
+}
+
+// The integer PCM decoder always returns finite values in [-1, 1].
+// Append each bounded tile in bulk when the output rate already matches.
+priv fn push_decoded(mut e: Encoder, audio: Audio, floating: bool, mut out: Vec<u8>) needs { std.tasks.Tasks } fails { EncodeError } {
+    if floating || e.convert.is_some() { return e.push(audio.channels, mut out)? }
+    for ch in 0..e.pcm.len() { e.pcm[ch].append_copy(audio.channels[ch]) }
+    e.samples += audio.channels[0].len()
+    process_ready(mut e, mut out)
+    if e.stats.frames == 0 { e.packer.flush(mut out, false) }
+}
+
+// Feed complete input frames. The MP3 header sent to stdout keeps its
+// original unknown length because there is no way to seek back to it.
+priv fn stream_wav(move prefix: std.bytes.Bytes, o: CliOptions, settings: Settings)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, AudioError, EncodeError, TagError } {
+    let (fmt, length) = stdin_wav(move prefix)?
+    let channels = if o.mono { 1u64 } else { fmt.count }
+    let encoder = Encoder.new(fmt.rate, channels, settings)?
+    let stride = fmt.count * fmt.width
+    let declared = (length ?? 0) / stride
+    let header = o.tag.bytes((declared.to_f64() / fmt.rate.to_f64() * 1000.0).round().to_u32())?
+    std.sys.Stdio.write_out(header)?
+    let timer = std.time.Timer.start()
+    let block = stride * if settings.live { 4096 } else { 262144 }
+    let remaining = length ?? std.u64.MAX
+    let samples: u64 = 0
+    let bytes: u64 = 0
+    let raw = std.bytes.Bytes.with_capacity(block)
+    let out: Vec<u8> = []
+    while remaining >= stride {
+        raw.clear()
+        let full = read_stdin_to(mut raw, std.num.min(block, remaining))?
+        if raw.len() < stride { break }
+        let audio = fmt.decode(raw, .None, o.mono)?
+        push_decoded(mut encoder, audio, fmt.floating, mut out)?
+        std.sys.Stdio.write_out(out)?
+        samples += raw.len() / stride
+        bytes += out.len()
+        out.clear()
+        if !full { break }
+        remaining -= raw.len()
+    }
+    let _summary = encoder.finish(mut out)
+    std.sys.Stdio.write_out(out)?
+    if o.verbose { show_stats("-", fmt.rate, samples, bytes + out.len(), timer) }
+}
+
+// Decode large, seekable WAVs in blocks. Keep the general reader for
+// containers whose data chunk lies beyond the initial header read.
+priv fn encode_wav_file(input: std.path.OsPath, path: std.path.OsPath, o: CliOptions, settings: Settings, regular: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, AudioError, EncodeError, TagError } {
+    let info = std.sys.Fs.stat_os(input)?
+    if !(info.kind is .File) || info.len < 1048576 { return false }
+    let fd = std.sys.Fs.open_os(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, 4096)?
+    if !is_wave_signature(prefix[0..4]) { return false }
+    let .Some((fmt, start, length)) = wav_layout(prefix)? else { return false }
+    let stride = fmt.count * fmt.width
+    let frames = std.num.min(info.len - start, length ?? std.u64.MAX) / stride
+    let encoder = Encoder.new(fmt.rate, if o.mono { 1 } else { fmt.count }, settings)?
+    let declared = if regular { frames } else { (length ?? 0) / stride }
+    let header = o.tag.bytes((declared.to_f64() / fmt.rate.to_f64() * 1000.0).round().to_u32())?
+    let timer = std.time.Timer.start()
+    let mp3: Vec<u8> = []
+    let at = 0u64
+    while at < frames {
+        let count = std.num.min(65536u64, frames - at)
+        let raw = std.sys.Fs.read_exact_at(fd, start + at * stride, count * stride)?
+        let audio = fmt.decode(raw, .None, o.mono)?
+        push_decoded(mut encoder, audio, fmt.floating, mut mp3)?
+        at += count
+    }
+    let summary = encoder.finish(mut mp3)
+    if regular { mp3.copy_from_slice(0, summary.header, 0, summary.header.len()) }
+    save_audio(path, header, mp3, regular)?
+    if o.verbose { show_stats(path.display_safe(), fmt.rate, frames, mp3.len(), timer) }
+    true
+}
+
+priv fn encode_input(input: std.path.OsPath, path: std.path.OsPath, o: CliOptions, settings: Settings)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, AudioError, EncodeError, TagError } {
+    let prefix = std.bytes.Bytes.new()
+    if input.is_dash() && path.is_dash() {
+        prefix = stdin_signature()?
+        if is_wave_signature(prefix) { return stream_wav(move prefix, o, settings)? }
+    }
+    let regular = !path.is_dash() && (!std.sys.Fs.exists_os(path)? || std.sys.Fs.stat_os(path)?.kind is .File)
+    if !input.is_dash() && encode_wav_file(input, path, o, settings, regular)? { return }
+    let audio = load_audio(input, o.mono, move prefix)?
+    let rate = audio.rate
+    if rate == 0 { fail EncodeError.SampleRate }
+    let frames = audio.channels[0].len()
+    let declared = if regular { frames } else { audio.declared ?? 0 }
+    let header = o.tag.bytes((declared.to_f64() / rate.to_f64() * 1000.0).round().to_u32())?
+    let timer = std.time.Timer.start()
+    let mp3 = if regular { encode(audio.channels, rate, settings)? }
+              else { encode_file(audio.channels, rate, settings, false)? }
+    save_audio(path, header, mp3, regular)?
+    if o.verbose { show_stats(path.display_safe(), rate, frames, mp3.len(), timer) }
+}
+
+priv fn encode_path(input: std.path.OsPath, output: std.path.OsPath, o: CliOptions, settings: Settings)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, CliError, TagError } {
+    if output.is_dash() && std.sys.Stdio.is_tty(1) { fail CliError { reason: "an MP3 file does not go to a terminal" } }
+    let path = output_target(output)?
+    let name = input.display_safe()
+    encode_input(input, path, o, settings) catch {
+        AudioError { reason } => fail CliError { reason: "$name: $reason" },
+        EncodeError.Finished => fail CliError { reason: "encoder already finished" },
+        EncodeError.Channels => fail CliError { reason: "$name: only one or two channels are supported" },
+        EncodeError.Length => fail CliError { reason: "$name: the channels have different lengths" },
+        EncodeError.SampleRate => fail CliError { reason: "$name: unsupported input or output sample rate" },
+        EncodeError.Bitrate => fail CliError { reason: "unsupported bitrate, see velvetmp3 --help" },
+        EncodeError.Quality => fail CliError { reason: "VBR quality must be at least 0 and less than 10" },
+        _ => ?,
+    }
+}
+
+priv fn report_cli(reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("velvetmp3: $reason")
+}
+
+priv fn batch_encode(files: [std.path.OsPath], folder: std.path.OsPath, o: CliOptions)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { CliError, std.sys.IoError } {
+    if files.is_empty() { fail CliError { reason: "-o FOLDER needs files to encode" } }
+    let outputs: Vec<std.path.OsPath> = []
+    let names: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let .Some(stem) = files[i].file_stem() else { fail CliError { reason: "invalid input file name" } }
+        let key = std.text.lower(std.path.OsPath.from_bytes(stem).to_str_lossy())
+        if names.lookup(key) is .Some(j) {
+            fail CliError { reason: "${files[j].display_safe()} and ${files[i].display_safe()} have the same output name if capital letters make no difference" }
+        }
+        names.insert(move key, i)
+        let leaf = std.bytes.Bytes.new()
+        leaf.push_bytes(stem)
+        leaf.push_str(".mp3")
+        let output = folder.join(leaf)
+        guard_output(output, files)?
+        outputs.push(move output)
+    }
+    if folder.is_valid_utf8() {
+        std.sys.Fs.make_dir_all(folder.to_str_lossy())?
+    } else if !std.sys.Fs.exists_os(folder)? {
+        std.sys.Fs.create_dir_mode_os(folder, 0o777)?
+    }
+    // Divide the requested parallelism between files and the frames in each.
+    let threads = if o.settings.threads == 0 { std.tasks.Tasks.width() } else { o.settings.threads }
+    let workers = std.num.min(files.len(), threads)
+    let settings = o.settings
+    settings.threads = threads / workers
+    let results = std.tasks.for_n_bounded(files.len(), workers) { i =>
+        try {
+            encode_path(files[i], outputs[i], o, settings)?
+            true
+        } catch {
+            CliError { reason } => {
+                report_cli(reason)
+                false
+            },
+            TagError { reason } => {
+                report_cli(reason)
+                false
+            },
+            std.sys.IoError { path, kind } => {
+                report_cli("$path: ${kind.message()}")
+                false
+            },
+        }
+    }
+    let failed: u64 = 0
+    for i in 0..files.len() {
+        if !results[i] { failed += 1 } else if !o.quiet { std.sys.Stdio.eprintln(outputs[i].display_safe()) }
+    }
+    if failed != 0 { fail CliError { reason: "$failed of ${files.len()} files failed" } }
+}
+
+priv fn cli_run(args: [std.bytes.Bytes])
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { CliError, std.sys.IoError, TagError } {
+    let files: Vec<std.path.OsPath> = []
+    let folder: Option<std.path.OsPath> = .None
+    let o = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = std.path.OsPath.from_bytes(args[i])
+        i += 1
+        if arg.is_dash() || !arg.starts_with_bytes(b"-") || !arg.is_valid_utf8() {
+            files.push(move arg)
+            continue
+        }
+        let a = arg.to_str_lossy()
+        match a {
+            "-m" => o.mono = true,
+            "-v" => o.verbose = true,
+            "-q" => o.quiet = true,
+            "--live" => o.settings.live = true,
+            "-h" | "--help" => {
+                std.sys.Stdio.write_out("$CLI_HELP\n")?
+                return
+            },
+            "--version" => {
+                std.sys.Stdio.write_out("Velvet MP3 0.1.0\n")?
+                return
+            },
+            _ => {
+                if i == args.len() { fail CliError { reason: "$a needs a value" } }
+                let value = std.path.OsPath.from_bytes(args[i])
+                i += 1
+                match a {
+                    "-o" => folder = .Some(move value),
+                    "--cover" => o.tag.cover(std.sys.Fs.read_os(value)?)?,
+                    "--chapters" => {
+                        let text = std.bytes.to_str(std.sys.Fs.read_os(value)?) ?? fail CliError { reason: "chapters must be UTF-8" }
+                        read_chapters(text, mut o.tag)?
+                    },
+                    _ => {
+                        let s = value.to_str() ?? fail CliError { reason: "the value of $a is not valid text" }
+                        set_option(mut o, a, s)?
+                    },
+                }
+            },
+        }
+    }
+    if folder is .Some(dir) { return batch_encode(files, dir, o)? }
+    if files.len() == 0 || files.len() > 2 { fail CliError { reason: CLI_HELP } }
+    let output = if files.len() == 2 { files[1].clone() } else if files[0].is_dash() { files[0].clone() }
+                 else { files[0].with_extension_str("mp3") ?? fail CliError { reason: "invalid input name" } }
+    guard_output(output, files[0..1])?
+    encode_path(files[0], output, o, o.settings)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        cli_run(std.os.args_bytes()) catch {
+            CliError { reason } => {
+                report_cli(reason)
+                return 1
+            },
+            TagError { reason } => {
+                report_cli(reason)
+                return 1
+            },
+            std.sys.IoError { path, kind } => {
+                report_cli("$path: ${kind.message()}")
+                return 1
+            },
+        }
+        0
+    }
+}

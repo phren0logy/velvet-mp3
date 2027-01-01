@@ -1,0 +1,906 @@
+namespace velvet
+
+// Region boundaries are in lines, before clipping to the big_values part.
+@inline(always)
+priv fn cuts(g: Granule, c: Coding) -> [u64; 2] {
+    let edges = g.layout.long_edges()
+    if edges.len() == 0 { return [36, 576] }
+    let a = c.region0.to_u64() + 1
+    [edges[a], edges[std.num.min(a + c.region1.to_u64() + 1, 22)]]
+}
+
+@inline(always)
+priv fn trim_region(pos: u64, bounds: [u64; 2]) -> u64 {
+    if pos < bounds[0] { 0 } else if pos < bounds[1] { 1 } else { 2 }
+}
+
+@inline(always)
+priv fn noise_slope_log(w: Weight, lnv: f32) -> f32 {
+    let scale = w.scale * w.matter * w.noise
+    scale * w.power * fast_exp2((w.power - 1.0) * lnv)
+}
+
+@inline(always)
+priv fn noise_slope(w: Weight, n: f32) -> f32 {
+    let scale = w.scale * w.matter * w.noise
+    if w.power == 1.0 { return scale }
+    scale * w.power * fast_exp2((w.power - 1.0) * fast_log2(n * w.noise))
+}
+
+@inline(always)
+priv fn loss_slope(w: Weight, left: f32) -> f32 {
+    let lost = std.f32.max(1.0 - left * w.energy, 0.0)
+    w.scale * w.loss * 2.0 * lost * w.energy
+}
+
+@inline(always)
+priv fn slopes(g: Granule, b: u64, state: (f32, f32)) -> (f32, f32) {
+    let w = g.weight[b]
+    (noise_slope(w, state.0), loss_slope(w, state.1))
+}
+
+// Keep the noise slope until the noise changes by more than five percent.
+// Lifted bands also track distortion and its noise term for exact 0/1 decisions.
+@derive(Copy)
+priv struct TrimBand {
+    state: (f32, f32)
+    slope: (f32, f32)
+    ref_n: f32
+    cur_d: f32 = 0.0
+    cur_nt: f32 = 0.0
+    inv_n: f32 = 0.0
+    slope_ready: bool = true
+    log_ready: bool = false
+    log_nv: f32 = 0.0
+}
+
+@inline(always)
+priv fn ensure_slope(mut band: TrimBand, w: Weight) {
+    if band.slope_ready { return }
+    let ns = if w.power == 1.0 {
+        w.scale * w.matter * w.noise
+    } else {
+        let lnv = fast_log2(band.state.0 * w.noise)
+        band.log_nv = lnv
+        band.log_ready = true
+        noise_slope_log(w, lnv)
+    }
+    band.slope = (ns, loss_slope(w, band.state.1))
+    band.ref_n = band.state.0
+    band.slope_ready = true
+}
+
+@inline(always)
+priv fn refresh_slopes(mut band: TrimBand, w: Weight) {
+    band.slope.1 = loss_slope(w, band.state.1)
+    if w.power != 1.0 && std.f32.abs(band.state.0 - band.ref_n) > 0.05 * band.ref_n {
+        let lnv = fast_log2(band.state.0 * w.noise)
+        band.slope.0 = noise_slope_log(w, lnv)
+        band.ref_n = band.state.0
+        band.log_nv = lnv
+        band.log_ready = true
+    } else {
+        band.log_ready = false
+    }
+}
+
+@inline(always)
+priv fn trim_loss(w: Weight, left: f32) -> f32 {
+    let lost: f32 = if w.energy == 0.0 { 0.0 } else { std.f32.max(1.0 - left * w.energy, 0.0) }
+    w.scale * w.loss * (lost * lost)
+}
+
+@inline(always)
+priv fn trim_inverse(w: Weight, n: f32) -> f32 {
+    if w.power != 1.0 && n > 1e-20 { 1.0 / n } else { 0.0 }
+}
+
+@inline(always)
+priv fn reset_trim_dist(mut band: TrimBand, w: Weight) {
+    let nv = band.state.0 * w.noise
+    let term = if w.power == 1.0 { nv } else { fast_exp2(w.power * fast_log2(nv)) }
+    band.cur_nt = w.scale * w.matter * term
+    band.cur_d = band.cur_nt + trim_loss(w, band.state.1)
+    band.inv_n = trim_inverse(w, band.state.0)
+}
+
+@inline(always)
+priv fn trim_dist(band: TrimBand, w: Weight, dn: f32, left: f32) -> (f32, f32) {
+    let n = std.f32.max(band.state.0 + dn, 0.0)
+    let p = w.power
+    let nt = if p == 1.0 {
+        w.scale * w.matter * (n * w.noise)
+    } else if band.inv_n > 0.0 && std.f32.abs(dn) <= 0.25 * band.state.0 {
+        let u = dn * band.inv_n
+        band.cur_nt * (1.0 + p * u * (1.0 + 0.5 * (p - 1.0) * u * (1.0 + (p - 2.0) * (1.0f32 / 3.0) * u)))
+    } else {
+        w.scale * w.matter * fast_exp2(p * fast_log2(n * w.noise))
+    }
+    (nt + trim_loss(w, left), nt)
+}
+
+// Candidate order is lower both, lower first, lower second, keep both.
+// Strict comparisons keep the earliest winner on ties.
+@inline(always)
+priv fn trim_winner(j00: f32, j01: f32, j10: f32, j11: f32) -> u64 {
+    let best = j00
+    let win: u64 = 0
+    if j01 < best {
+        best = j01
+        win = 1
+    }
+    if j10 < best {
+        best = j10
+        win = 2
+    }
+    if j11 < best { 3 } else { win }
+}
+
+@inline(always) @overflow(wrap)
+priv fn trim_lengths_small(ls: [u8], a: u16, b: u16, a0: u16, b0: u16) -> [u32; 4] {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let x0 = a0.to_u64()
+    let y0 = b0.to_u64()
+    [ls[((x0 << 4) | y0) & 255].to_u32(), ls[((x0 << 4) | y) & 255].to_u32(),
+     ls[((x << 4) | y0) & 255].to_u32(), ls[((x << 4) | y) & 255].to_u32()]
+}
+
+@inline(always) @overflow(wrap)
+priv fn trim_lengths_large(ls: [u8], lin: u32, a: u16, b: u16, a0: u16, b0: u16) -> [u32; 4] {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    let x0 = a0.to_u64()
+    let y0 = b0.to_u64()
+    let ex: u32 = if x >= 15 { lin } else { 0 }
+    let ey: u32 = if y >= 15 { lin } else { 0 }
+    let ex0: u32 = if x0 >= 15 { lin } else { 0 }
+    let ey0: u32 = if y0 >= 15 { lin } else { 0 }
+    let hi = std.num.min(x, 15) << 4
+    let lo = std.num.min(x0, 15) << 4
+    let r = std.num.min(y, 15)
+    let r0 = std.num.min(y0, 15)
+    [ls[(lo | r0) & 255].to_u32() + ex0 + ey0, ls[(lo | r) & 255].to_u32() + ex0 + ey,
+     ls[(hi | r0) & 255].to_u32() + ex + ey0, ls[(hi | r) & 255].to_u32() + ex + ey]
+}
+
+@inline(always)
+priv fn trim_line(x: f32, y: f32) -> (f32, f32) {
+    let e = x - y
+    (e * e, y * y)
+}
+
+@inline(always)
+priv fn trim_cost(line: (f32, f32), slope: (f32, f32)) -> f32 {
+    line.0 * slope.0 - line.1 * slope.1
+}
+
+@inline(always)
+priv fn trim_exact_pair(mut band: TrimBand, w: Weight, a: u16, b: u16, dn_a: f32, dn_b: f32,
+                        s2: f32, bits: [u32; 4], price: f32) -> u64 {
+    let left = band.state.1
+    let j11 = band.cur_d + price * bits[3].to_f32()
+    if a == 0 || b == 0 {
+        let d = trim_dist(band, w, if a == 0 { dn_b } else { dn_a }, left - s2)
+        if j11 < d.0 + price * bits[0].to_f32() { return 3 }
+        band.cur_d = d.0
+        band.cur_nt = d.1
+        return 0
+    }
+    let d00 = trim_dist(band, w, dn_a + dn_b, left - 2.0 * s2)
+    let d01 = trim_dist(band, w, dn_a, left - s2)
+    let d10 = trim_dist(band, w, dn_b, left - s2)
+    let win = trim_winner(d00.0 + price * bits[0].to_f32(), d01.0 + price * bits[1].to_f32(),
+                          d10.0 + price * bits[2].to_f32(), j11)
+    if win != 3 {
+        let d = if win == 0 { d00 } else if win == 1 { d01 } else { d10 }
+        band.cur_d = d.0
+        band.cur_nt = d.1
+    }
+    win
+}
+
+// Both terms of a nonzero pair are added then subtracted, including a
+// retained line. Cancelling the two operations would change f32 rounding.
+@inline(always)
+priv fn trim_replace(state: (f32, f32), new_line: (f32, f32), old_line: (f32, f32)) -> (f32, f32) {
+    (std.f32.max(state.0 + new_line.0 - old_line.0, 0.0), state.1 + new_line.1 - old_line.1)
+}
+
+// Fast path when a > 0 and b == 0 (or symmetrically a == 0 and b > 0).
+@inline(always) @overflow(wrap)
+priv fn trim_single(mut band: TrimBand, w: Weight, step: f32, price: f32,
+                    x: f32, v: u16, b_lo: u32, b_hi: u32) -> (bool, u32) {
+    let v0 = v - 1
+    let p1 = trim_line(x, POW43_TABLE[v.to_u64() & (POWERS - 1)] * step)
+    let p0 = trim_line(x, POW43_TABLE[v0.to_u64() & (POWERS - 1)] * step)
+    ensure_slope(mut band, w)
+    let c0 = trim_cost(p0, band.slope)
+    let c1 = trim_cost(p1, band.slope)
+    let j0 = c0 + price * b_lo.to_f32()
+    let j1 = c1 + price * b_hi.to_f32()
+    if j1 < j0 { return (false, b_hi) }
+    band.state = trim_replace(band.state, p0, p1)
+    refresh_slopes(mut band, w)
+    (true, b_lo)
+}
+
+// Return the chosen values and their old/new bit counts.
+@inline(always) @overflow(wrap)
+priv fn trim_pair_small_approx(mut band: TrimBand, w: Weight, step: f32, price: f32,
+                               ls_in: [u8], ax: f32, bx: f32, a: u16, b: u16) -> (u16, u16, u32, u32) {
+    let ls = ls_in[0..256]
+    if a == 0 {
+        let b0 = b - 1
+        let prev = ls[b.to_u64() & 255].to_u32()
+        let lo = ls[b0.to_u64() & 255].to_u32()
+        if lo >= prev { return (0, b, prev, prev) }
+        let (drop, bits) = trim_single(mut band, w, step, price, bx, b, lo, prev)
+        return if drop { (0, b0, prev, bits) } else { (0, b, prev, prev) }
+    }
+    if b == 0 {
+        let a0 = a - 1
+        let prev = ls[(a.to_u64() << 4) & 255].to_u32()
+        let lo = ls[(a0.to_u64() << 4) & 255].to_u32()
+        if lo >= prev { return (a, 0, prev, prev) }
+        let (drop, bits) = trim_single(mut band, w, step, price, ax, a, lo, prev)
+        return if drop { (a0, 0, prev, bits) } else { (a, 0, prev, prev) }
+    }
+    let a0 = a - 1
+    let b0 = b - 1
+    let bits = trim_lengths_small(ls, a, b, a0, b0)
+    let prev = bits[3]
+    if bits[0] >= prev && bits[1] >= prev && bits[2] >= prev { return (a, b, prev, prev) }
+    let pa1 = trim_line(ax, POW43_SMALL[a.to_u64() & 15] * step)
+    let pb1 = trim_line(bx, POW43_SMALL[b.to_u64() & 15] * step)
+    let pa0 = trim_line(ax, POW43_SMALL[a0.to_u64() & 15] * step)
+    let pb0 = trim_line(bx, POW43_SMALL[b0.to_u64() & 15] * step)
+    ensure_slope(mut band, w)
+    let ca0 = trim_cost(pa0, band.slope)
+    let ca1 = trim_cost(pa1, band.slope)
+    let cb0 = trim_cost(pb0, band.slope)
+    let cb1 = trim_cost(pb1, band.slope)
+    let win = trim_winner(ca0 + cb0 + price * bits[0].to_f32(), ca0 + cb1 + price * bits[1].to_f32(),
+                          ca1 + cb0 + price * bits[2].to_f32(), ca1 + cb1 + price * prev.to_f32())
+    if win == 3 { return (a, b, prev, prev) }
+    let p = if (win & 2) != 0 { a } else { a0 }
+    let q = if (win & 1) != 0 { b } else { b0 }
+    band.state = trim_replace(band.state, if p != a { pa0 } else { pa1 }, pa1)
+    band.state = trim_replace(band.state, if q != b { pb0 } else { pb1 }, pb1)
+    refresh_slopes(mut band, w)
+    (p, q, prev, bits[win])
+}
+
+@inline(always) @overflow(wrap)
+priv fn trim_pair_large_approx(mut band: TrimBand, w: Weight, step: f32, price: f32,
+                               ls_in: [u8], lin: u32, ax: f32, bx: f32, a: u16, b: u16) -> (u16, u16, u32, u32) {
+    let ls = ls_in[0..256]
+    if a > 15 && b > 15 {
+        let size = ls[255].to_u32() + 2 * lin
+        return (a, b, size, size)
+    }
+    let a0: u16 = if a == 0 { 0 } else { a - 1 }
+    let b0: u16 = if b == 0 { 0 } else { b - 1 }
+    let bits = trim_lengths_large(ls, lin, a, b, a0, b0)
+    let prev = bits[3]
+    if bits[0] >= prev && bits[1] >= prev && bits[2] >= prev { return (a, b, prev, prev) }
+    let zero = (0.0f32, 0.0f32)
+    let pa1 = if a == 0 { zero } else { trim_line(ax, POW43_TABLE[a.to_u64() & (POWERS - 1)] * step) }
+    let pb1 = if b == 0 { zero } else { trim_line(bx, POW43_TABLE[b.to_u64() & (POWERS - 1)] * step) }
+    let pa0 = if a == 0 { zero } else { trim_line(ax, POW43_TABLE[a0.to_u64() & (POWERS - 1)] * step) }
+    let pb0 = if b == 0 { zero } else { trim_line(bx, POW43_TABLE[b0.to_u64() & (POWERS - 1)] * step) }
+    ensure_slope(mut band, w)
+    let ca0: f32 = if a == 0 { 0.0 } else { trim_cost(pa0, band.slope) }
+    let ca1: f32 = if a == 0 { 0.0 } else { trim_cost(pa1, band.slope) }
+    let cb0: f32 = if b == 0 { 0.0 } else { trim_cost(pb0, band.slope) }
+    let cb1: f32 = if b == 0 { 0.0 } else { trim_cost(pb1, band.slope) }
+    let win = trim_winner(ca0 + cb0 + price * bits[0].to_f32(), ca0 + cb1 + price * bits[1].to_f32(),
+                          ca1 + cb0 + price * bits[2].to_f32(), ca1 + cb1 + price * prev.to_f32())
+    if win == 3 { return (a, b, prev, prev) }
+    let p = if (win & 2) != 0 { a } else { a0 }
+    let q = if (win & 1) != 0 { b } else { b0 }
+    if p == a && q == b { return (a, b, prev, prev) }
+    band.state = trim_replace(band.state, if p != a { pa0 } else { pa1 }, pa1)
+    band.state = trim_replace(band.state, if q != b { pb0 } else { pb1 }, pb1)
+    refresh_slopes(mut band, w)
+    (p, q, prev, bits[win])
+}
+
+@inline(always) @overflow(wrap)
+priv fn trim_pair_exact(mut band: TrimBand, w: Weight, step: f32, price: f32,
+                        ls_in: [u8], lin: u32, small: bool,
+                        ax: f32, bx: f32, a: u16, b: u16) -> (u16, u16, u32, u32) {
+    let ls = ls_in[0..256]
+    if a > 15 && b > 15 {
+        let size = ls[255].to_u32() + 2 * lin
+        return (a, b, size, size)
+    }
+    let a0: u16 = if a == 0 { 0 } else { a - 1 }
+    let b0: u16 = if b == 0 { 0 } else { b - 1 }
+    let bits = if small { trim_lengths_small(ls, a, b, a0, b0) } else { trim_lengths_large(ls, lin, a, b, a0, b0) }
+    let prev = bits[3]
+    if bits[0] >= prev && bits[1] >= prev && bits[2] >= prev { return (a, b, prev, prev) }
+    let binary = (a | b) <= 1
+    let zero = (0.0f32, 0.0f32)
+    let pa1 = if a == 0 { zero } else { trim_line(ax, POW43_TABLE[a.to_u64() & (POWERS - 1)] * step) }
+    let pb1 = if b == 0 { zero } else { trim_line(bx, POW43_TABLE[b.to_u64() & (POWERS - 1)] * step) }
+    let pa0 = if a == 0 { zero } else { trim_line(ax, POW43_TABLE[a0.to_u64() & (POWERS - 1)] * step) }
+    let pb0 = if b == 0 { zero } else { trim_line(bx, POW43_TABLE[b0.to_u64() & (POWERS - 1)] * step) }
+    let win = if binary {
+        trim_exact_pair(mut band, w, a, b, pa0.0 - pa1.0, pb0.0 - pb1.0, step * step, bits, price)
+    } else {
+        ensure_slope(mut band, w)
+        let ca0: f32 = if a == 0 { 0.0 } else { trim_cost(pa0, band.slope) }
+        let ca1: f32 = if a == 0 { 0.0 } else { trim_cost(pa1, band.slope) }
+        let cb0: f32 = if b == 0 { 0.0 } else { trim_cost(pb0, band.slope) }
+        let cb1: f32 = if b == 0 { 0.0 } else { trim_cost(pb1, band.slope) }
+        trim_winner(ca0 + cb0 + price * bits[0].to_f32(), ca0 + cb1 + price * bits[1].to_f32(),
+                    ca1 + cb0 + price * bits[2].to_f32(), ca1 + cb1 + price * prev.to_f32())
+    }
+    if win == 3 { return (a, b, prev, prev) }
+    let p = if (win & 2) != 0 { a } else { a0 }
+    let q = if (win & 1) != 0 { b } else { b0 }
+    if p == a && q == b { return (a, b, prev, prev) }
+    band.state = trim_replace(band.state, if p != a { pa0 } else { pa1 }, pa1)
+    band.state = trim_replace(band.state, if q != b { pb0 } else { pb1 }, pb1)
+    if binary {
+        band.inv_n = trim_inverse(w, band.state.0)
+    } else {
+        reset_trim_dist(mut band, w)
+    }
+    refresh_slopes(mut band, w)
+    (p, q, prev, bits[win])
+}
+
+@inline(always)
+priv fn crosses_table_bound(v: u16) -> bool {
+    if v < 16 { ((1u32 << v.to_u32()) & 0x015e) != 0 } else { ((v - 15) & (v - 16)) == 0 }
+}
+
+@inline(always)
+priv fn trim_undo(mut undo: [(u16, u16); 64], mut n: u64, mut overflow: Vec<(u16, u16)>, i: u64, value: u16) {
+    if n < 64 {
+        undo[n] = (i.to_u16(), value)
+        n += 1
+    } else {
+        overflow.push((i.to_u16(), value))
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn trim_quad(ix: [u16], q: u64) -> u64 {
+    (((ix[q] << 3) | (ix[q + 1] << 2) | (ix[q + 2] << 1) | ix[q + 3]) & 15).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn record_trim_change(mut ix: [u16; 576], mut undo: [(u16, u16); 64], mut n_undo: u64,
+                           mut undo_overflow: Vec<(u16, u16)>, i: u64, big: u64, peak: u16,
+                           a: u16, c: u16, p: u16, q: u16) -> bool {
+    let replan = (i + 2 >= big && p <= 1 && q <= 1) ||
+                 (((a == peak && p < a) || (c == peak && q < c)) && crosses_table_bound(peak))
+    if p != a { trim_undo(mut undo, mut n_undo, mut undo_overflow, i, a) }
+    if q != c { trim_undo(mut undo, mut n_undo, mut undo_overflow, i + 1, c) }
+    ix[i] = p
+    ix[i + 1] = q
+    replan
+}
+
+@inline(never) @overflow(wrap)
+priv fn trim_fused(g: Granule, t: Tables, price: f32, coding: Coding, band_step: [f32; 39], band_max: [u16; 39],
+                   mut band_state: [(f32, f32); 39], mut ix: [u16; 576], mut undo: [(u16, u16); 64],
+                   mut n_undo: u64, mut undo_overflow: Vec<(u16, u16)>) -> (i64, bool, u64) {
+    let big = coding.big_values * 2
+    let limit = big + 4 * coding.quads
+    let bounds = cuts(g, coding)
+    let bits_saved: i64 = 0
+    let replan = false
+    let changed: u64 = 0
+
+    // Each big_values pair uses its band's region table.
+    for b in 0..g.layout.nbands {
+        let start = g.layout.edges[b]
+        if start >= big { break }
+        let peak = band_max[b]
+        if peak == 0 { continue }
+        let table = coding.table[trim_region(start, bounds)].to_u64()
+        if table == 0 { continue }
+        let end = std.num.min(g.layout.edges[b + 1], big)
+        let book = HUFF_BOOK[table].to_u64()
+        let ls = t.packed.len_sign[book]
+        let lin = LINBITS[table].to_u32()
+        let step = band_step[b]
+        let w = g.weight[b]
+        let exact = g.layout.band_lift[b]
+        let st = band_state[b]
+        let band = TrimBand { state: st, slope: (0.0, 0.0), ref_n: st.0, slope_ready: false }
+        let small = peak < 15
+        let bflag = 1u64 << b
+        if exact {
+            reset_trim_dist(mut band, w)
+            if peak > 1 { ensure_slope(mut band, w) }
+            let i = start
+            while i < end {
+                let a = ix[i]
+                let c = ix[i + 1]
+                if (a | c) != 0 {
+                    let (p, q, before, after) = trim_pair_exact(mut band, w, step, price, ls, lin, small, g.abs_x[i], g.abs_x[i + 1], a, c)
+                    if p != a || q != c {
+                        bits_saved += before.to_i64() - after.to_i64()
+                        if record_trim_change(mut ix, mut undo, mut n_undo, mut undo_overflow, i, big, peak, a, c, p, q) {
+                            replan = true
+                        }
+                        changed |= bflag
+                    }
+                }
+                i += 2
+            }
+        } else if small {
+            let i = start
+            while i < end {
+                let a = ix[i]
+                let c = ix[i + 1]
+                if (a | c) != 0 {
+                    let (p, q, before, after) = trim_pair_small_approx(mut band, w, step, price, ls, g.abs_x[i], g.abs_x[i + 1], a, c)
+                    if p != a || q != c {
+                        bits_saved += before.to_i64() - after.to_i64()
+                        if record_trim_change(mut ix, mut undo, mut n_undo, mut undo_overflow, i, big, peak, a, c, p, q) {
+                            replan = true
+                        }
+                        changed |= bflag
+                    }
+                }
+                i += 2
+            }
+        } else {
+            let i = start
+            while i < end {
+                let a = ix[i]
+                let c = ix[i + 1]
+                if (a | c) != 0 {
+                    let (p, q, before, after) = trim_pair_large_approx(mut band, w, step, price, ls, lin, g.abs_x[i], g.abs_x[i + 1], a, c)
+                    if p != a || q != c {
+                        bits_saved += before.to_i64() - after.to_i64()
+                        if record_trim_change(mut ix, mut undo, mut n_undo, mut undo_overflow, i, big, peak, a, c, p, q) {
+                            replan = true
+                        }
+                        changed |= bflag
+                    }
+                }
+                i += 2
+            }
+        }
+        band_state[b] = band.state
+    }
+
+    // Quads are aligned relative to big, and can straddle bands. Re-read
+    // their current pattern on each pair. Slopes are held for both lines
+    // of a pair, while lifted bands update the distortion after each line.
+    if coding.quads != 0 {
+        let len = QUAD_LEN[coding.quad_table.to_u64()]
+        for b in 0..g.layout.nbands {
+            let lo = std.num.max(g.layout.edges[b], big)
+            if lo >= limit { break }
+            let hi = std.num.min(g.layout.edges[b + 1], limit)
+            if hi <= lo || band_max[b] == 0 { continue }
+            let step = band_step[b]
+            let s2 = step * step
+            let w = g.weight[b]
+            let exact = g.layout.band_lift[b]
+            let st = band_state[b]
+            let band = TrimBand { state: st, slope: (0.0, 0.0), ref_n: st.0, slope_ready: false }
+            if exact { reset_trim_dist(mut band, w) }
+            let bflag = 1u64 << b
+            let i = lo
+            while i < hi {
+                if (ix[i] | ix[i + 1]) != 0 {
+                    let q = i - ((i - big) & 3)
+                    let v = trim_quad(ix, q)
+                    let any = false
+                    for k in i..i + 2 {
+                        let bit = 8u64 >> (k - q)
+                        if (v & bit) == 0 { continue }
+                        let without = (v ^ bit) & 15
+                        let saved = len[v & 15].to_i64() + 1 - len[without].to_i64()
+                        let ax = g.abs_x[k]
+                        let err = ax - step
+                        let dn = ax * ax - err * err
+                        let left = band.state.1 - s2
+                        let noise = std.f32.max(band.state.0 + dn, 0.0)
+                        let cost = price * saved.to_f32()
+                        if exact {
+                            let d = trim_dist(band, w, dn, left)
+                            if !(d.0 - band.cur_d < cost) { continue }
+                            band.cur_d = d.0
+                            band.cur_nt = d.1
+                            band.inv_n = trim_inverse(w, noise)
+                        } else {
+                            ensure_slope(mut band, w)
+                            if !(dn * band.slope.0 + s2 * band.slope.1 < cost) { continue }
+                        }
+                        band.state = (noise, left)
+                        trim_undo(mut undo, mut n_undo, mut undo_overflow, k, 1)
+                        ix[k] = 0
+                        v = without
+                        bits_saved += saved
+                        changed |= bflag
+                        any = true
+                        if q + 4 >= limit && without == 0 { replan = true }
+                    }
+                    if any && !exact { refresh_slopes(mut band, w) }
+                }
+                i += 2
+            }
+            band_state[b] = band.state
+        }
+    }
+    (bits_saved, replan || bits_saved >= 48, changed)
+}
+
+// Four independent reconstructions at a time. Accumulate the even and
+// odd lines in order, the same two running sums as the scalar tail.
+@inline(always) @overflow(wrap)
+priv fn polish_quantize(t: Tables, x: [f32], root: [f32], step: f32, inv: f32, peak: u16, mut out: [u16]) -> (f32, f32) {
+    let n = out.len()
+    let xs = x[0..n]
+    let rs = root[0..n]
+    let up = t.shape.up
+    let n0: f32 = 0.0
+    let n1: f32 = 0.0
+    let l0: f32 = 0.0
+    let l1: f32 = 0.0
+    let i: u64 = 0
+    let vs = std.simd.f32x4.splat(step)
+    let vi = std.simd.f32x4.splat(inv)
+    let vu = std.simd.f32x4.splat(up)
+    if peak == 1 {
+        let vone = std.simd.f32x4.splat(1.0)
+        let vzero = std.simd.f32x4.splat(0.0)
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(rs, i) * vi + vu
+            let mask = v >= vone
+            let bits = mask.bitmask()
+            out[i] = (bits & 1).to_u16()
+            out[i + 1] = ((bits >> 1) & 1).to_u16()
+            out[i + 2] = ((bits >> 2) & 1).to_u16()
+            out[i + 3] = (bits >> 3).to_u16()
+            let y = std.simd.f32x4.select(mask, vs, vzero)
+            let e = std.simd.f32x4.load_slice(xs, i) - y
+            let ee = e * e
+            let yy = y * y
+            n0 += ee.lane(0); n1 += ee.lane(1); n0 += ee.lane(2); n1 += ee.lane(3)
+            l0 += yy.lane(0); l1 += yy.lane(1); l0 += yy.lane(2); l1 += yy.lane(3)
+            i += 4
+        }
+    } else if peak <= 15 {
+        let magic4 = x4(8388608.0)
+        let mask4 = std.simd.u32x4.splat(15)
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(rs, i) * vi + vu
+            let whole = std.simd.f32x4.from_array([
+                v.lane(0).floor(), v.lane(1).floor(), v.lane(2).floor(), v.lane(3).floor()
+            ])
+            let q = (whole + magic4).to_bits() & mask4
+            let q0 = q.lane(0).to_u64() & 15
+            let q1 = q.lane(1).to_u64() & 15
+            let q2 = q.lane(2).to_u64() & 15
+            let q3 = q.lane(3).to_u64() & 15
+            out[i] = q0.to_u16(); out[i + 1] = q1.to_u16(); out[i + 2] = q2.to_u16(); out[i + 3] = q3.to_u16()
+            let y = std.simd.f32x4.from_array([
+                POW43_SMALL[q0], POW43_SMALL[q1], POW43_SMALL[q2], POW43_SMALL[q3]
+            ]) * vs
+            let e = std.simd.f32x4.load_slice(xs, i) - y
+            let ee = e * e
+            let yy = y * y
+            n0 += ee.lane(0); n1 += ee.lane(1); n0 += ee.lane(2); n1 += ee.lane(3)
+            l0 += yy.lane(0); l1 += yy.lane(1); l0 += yy.lane(2); l1 += yy.lane(3)
+            i += 4
+        }
+    } else {
+        let magic4 = x4(8388608.0)
+        let mask4 = std.simd.u32x4.splat((POWERS - 1).to_u32())
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(rs, i) * vi + vu
+            let whole = std.simd.f32x4.from_array([
+                v.lane(0).floor(), v.lane(1).floor(), v.lane(2).floor(), v.lane(3).floor()
+            ])
+            let q = (whole + magic4).to_bits() & mask4
+            let q0 = q.lane(0).to_u64() & (POWERS - 1)
+            let q1 = q.lane(1).to_u64() & (POWERS - 1)
+            let q2 = q.lane(2).to_u64() & (POWERS - 1)
+            let q3 = q.lane(3).to_u64() & (POWERS - 1)
+            out[i] = q0.to_u16(); out[i + 1] = q1.to_u16(); out[i + 2] = q2.to_u16(); out[i + 3] = q3.to_u16()
+            let y = std.simd.f32x4.from_array([
+                POW43_TABLE[q0], POW43_TABLE[q1], POW43_TABLE[q2], POW43_TABLE[q3]
+            ]) * vs
+            let e = std.simd.f32x4.load_slice(xs, i) - y
+            let ee = e * e
+            let yy = y * y
+            n0 += ee.lane(0); n1 += ee.lane(1); n0 += ee.lane(2); n1 += ee.lane(3)
+            l0 += yy.lane(0); l1 += yy.lane(1); l0 += yy.lane(2); l1 += yy.lane(3)
+            i += 4
+        }
+    }
+    if i + 2 <= n {
+        let a = (rs[i] * inv + up).to_u16()
+        let b = (rs[i + 1] * inv + up).to_u16()
+        out[i] = a
+        out[i + 1] = b
+        let p = trim_line(xs[i], POW43_TABLE[a.to_u64() & (POWERS - 1)] * step)
+        let q = trim_line(xs[i + 1], POW43_TABLE[b.to_u64() & (POWERS - 1)] * step)
+        n0 += p.0
+        n1 += q.0
+        l0 += p.1
+        l1 += q.1
+    }
+    (n0 + n1, l0 + l1)
+}
+
+@inline(always) @overflow(wrap)
+priv fn polish_quads(mut band: TrimBand, w: Weight, x: [f32], step: f32, price: f32, mut out: [u16]) -> u64 {
+    let n = out.len()
+    if x.len() < n { return 0 }
+    let xs = x[0..n]
+    let qlen = QUAD_LEN[0]
+    let qbits = QUAD_BITS[0]
+    let total: u64 = 0
+    let s2 = step * step
+    let i: u64 = 0
+    while i < n {
+        let count = std.num.min(n - i, 4)
+        // An incomplete quad is left aligned for the removal decisions,
+        // then right aligned for the final bit count.
+        let v = if count == 4 {
+            trim_quad(out, i)
+        } else {
+            ((out[i].to_u64() << 3) | (out[i + 1].to_u64() << 2)) & 15
+        }
+        if v != 0 {
+            ensure_slope(mut band, w)
+            for off in 0..count {
+                let bit = 8u64 >> off
+                if (v & bit) == 0 { continue }
+                let without = (v ^ bit) & 15
+                let saved = qlen[v & 15].to_f32() + 1.0 - qlen[without].to_f32()
+                let ax = xs[i + off]
+                let err = ax - step
+                let z = ax * ax
+                let o = err * err
+                if (z - o) * band.slope.0 + s2 * band.slope.1 < price * saved {
+                    out[i + off] = 0
+                    v = without
+                    band.state = (std.f32.max(band.state.0 + z - o, 0.0), band.state.1 - s2)
+                    refresh_slopes(mut band, w)
+                }
+            }
+        }
+        total += qbits[(v >> (4 - count)) & 15].to_u64()
+        i += 4
+    }
+    total
+}
+
+@inline(always) @overflow(wrap)
+priv fn polish_pairs(mut band: TrimBand, t: Tables, w: Weight, x: [f32], step: f32, price: f32,
+                     mut out: [u16], peak: u16, table: Option<u8>, chosen: u8, fallback: bool) -> u64 {
+    if chosen == 0 { return 0 }
+    let n = out.len()
+    if x.len() < n { return 0 }
+    let xs = x[0..n]
+    let book = HUFF_BOOK[chosen.to_u64()].to_u64()
+    let ls = t.packed.len_sign[book]
+    let ls0 = ls[0].to_u64()
+    let total: u64 = 0
+    let lost_peak = false
+    let i: u64 = 0
+    if peak < 15 {
+        while i + 1 < n {
+            let a = out[i]
+            let b = out[i + 1]
+            if (a | b) == 0 {
+                total += ls0
+            } else {
+                let (p, q, _, bits) = trim_pair_small_approx(mut band, w, step, price, ls, xs[i], xs[i + 1], a, b)
+                total += bits.to_u64()
+                if p != a || q != b {
+                    if (a == peak && p < a) || (b == peak && q < b) { lost_peak = true }
+                    out[i] = p
+                    out[i + 1] = q
+                }
+            }
+            i += 2
+        }
+    } else {
+        let lin = LINBITS[chosen.to_u64()].to_u32()
+        while i + 1 < n {
+            let a = out[i]
+            let b = out[i + 1]
+            if (a | b) == 0 {
+                total += ls0
+            } else {
+                let (p, q, _, bits) = trim_pair_large_approx(mut band, w, step, price, ls, lin, xs[i], xs[i + 1], a, b)
+                total += bits.to_u64()
+                if p != a || q != b {
+                    if (a == peak && p < a) || (b == peak && q < b) { lost_peak = true }
+                    out[i] = p
+                    out[i + 1] = q
+                }
+            }
+            i += 2
+        }
+    }
+    // A fallback table can shrink only if the maximum actually fell.
+    if fallback && lost_peak {
+        for k in 0..n {
+            if out[k] >= peak { return total }
+        }
+        return t.packed.bits_near(out, table)
+    }
+    total
+}
+
+@inline(always)
+priv fn band_distortion(w: Weight, band: TrimBand) -> f32 {
+    let lost = if w.energy == 0.0 { 0.0f32 } else { (1.0f32 - std.f32.max(band.state.1, 0.0) * w.energy).max(0.0) }
+    let error = if w.power == 1.0 {
+        band.state.0 * w.noise
+    } else {
+        let lnv = if band.log_ready { band.log_nv } else { fast_log2(band.state.0 * w.noise) }
+        fast_exp2(w.power * lnv)
+    }
+    w.scale * (w.matter * error + w.loss * (lost * lost))
+}
+
+// Return the cost, (noise, remaining energy), and unpriced distortion.
+@inline(never) @overflow(wrap)
+priv fn code_band(g: Granule, t: Tables, b: u64, exp: i32, table: Option<u8>, price: f32,
+                  mut out: [u16]) -> (f32, (f32, f32), f32) {
+    let start = g.layout.edges[b]
+    let end = g.layout.edges[b + 1]
+    let e = std.num.max(exp + 256, 0).to_u64()
+    let step = t.step[e]
+    let inv = t.inverse[e]
+    let m = (g.peak_root[b] * inv + t.shape.up).to_u32_sat()
+    if m > MAX_VALUE.to_u32() { return (std.f32.INFINITY, (0.0, 0.0), std.f32.INFINITY) }
+    let x = g.abs_x[start..end]
+    let w = g.weight[b]
+    if m == 0 {
+        std.slice.fill(mut out, 0)
+        let n0: f32 = 0.0
+        let n1: f32 = 0.0
+        let i: u64 = 0
+        while i < x.len() {
+            n0 += x[i] * x[i]
+            n1 += x[i + 1] * x[i + 1]
+            i += 2
+        }
+        let d = distortion(w, n0 + n1, 0.0)
+        let bits = t.packed.zero_bits(out.len(), table)
+        return (d + price * bits.to_f32(), (n0 + n1, 0.0), d)
+    }
+    let peak = m.to_u16()
+    let st = polish_quantize(t, x, g.root[start..end], step, inv, peak, mut out)
+    let band = TrimBand { state: st, slope: (0.0, 0.0), ref_n: st.0, slope_ready: false }
+    let bits = if table.is_none() && peak == 1 {
+        polish_quads(mut band, w, x, step, price, mut out)
+    } else {
+        let fallback = if table is .Some(id) { !can_code(id, peak) } else { true }
+        let chosen = if fallback { t.packed.best_table_with_max(out, peak).0 } else { table ?? 0 }
+        polish_pairs(mut band, t, w, x, step, price, mut out, peak, table, chosen, fallback)
+    }
+    let state = (band.state.0, std.f32.max(band.state.1, 0.0))
+    let d = band_distortion(w, band)
+    (d + price * bits.to_f32(), state, d)
+}
+
+@inline(always) @overflow(wrap)
+priv fn polish_expected(curve: Curve, exp: i32, price: f32) -> f32 {
+    let offset = std.num.clamp(curve.zero - exp, 0, STEPS.to_i32() - 1)
+    let at = STEPS - 1 - offset.to_u64()
+    let known = std.num.max(at, curve.first) & (STEPS - 1)
+    curve.d[known] + price * (curve.r[known] + (known - at).to_f32() * curve.width * 0.1875)
+}
+
+// Try emptying the band and moving its scalefactor up to two steps in
+// either direction. Commit the changes together only if a fresh Huffman
+// plan lowers the whole granule's cost and fits the format.
+@overflow(wrap)
+priv fn polish(g: Granule, t: Tables, mut c: Choice, price: f32,
+               mut state: [(f32, f32); 39], mut d_band: [f32; 39]) -> bool {
+    if !std.f32.is_finite(c.distortion) { return false }
+    let short = g.layout.block == .Short
+    let split: u64 = if short { 18 } else { 11 }
+    let n: u64 = if short { 36 } else { 21 }
+    let slen = SLEN[c.compress.to_u64()]
+    let old = c.distortion + price * c.bits.to_f32()
+    let sf = c.sf
+    let ix = [0u16; 576]
+    let next_state = state
+    let next_d = d_band
+    let changed = false
+    let buf = [[0u16; 192]; 2]
+    let bounds = cuts(g, c.coding)
+    let big = c.coding.big_values * 2
+    let shift = 2i32 << c.scale.to_i32()
+    for b in 0..g.layout.nbands {
+        if state[b].1 == 0.0 && g.peak_root[b] == 0.0 { continue }
+        let start = g.layout.edges[b]
+        let end = g.layout.edges[b + 1]
+        let len = end - start
+        let table: Option<u8> = if start >= big { .None } else { .Some(c.coding.table[trim_region(start, bounds)]) }
+        let cur_exp = exponent_sf(g, c, sf, b)
+        let cur_bits = if state[b].1 > 0.0 {
+            t.packed.bits_near(c.ix[start..end], table)
+        } else {
+            t.packed.zero_bits(len, table)
+        }
+        let best = d_band[b] + price * cur_bits.to_f32()
+        let original = sf[b]
+        let chosen = original
+        let found = false
+        let winner: u64 = 0
+        if state[b].1 > 0.0 {
+            let empty = g.curves[b].d[STEPS - 1]
+            let j = empty + price * t.packed.zero_bits(len, table).to_f32()
+            if j < best {
+                best = j
+                next_state[b] = (g.energy[b], 0.0)
+                next_d[b] = empty
+                std.slice.fill(mut buf[winner][0..len], 0)
+                found = true
+            }
+        }
+        if b < n {
+            let width = if b >= split { slen[1] } else { slen[0] }
+            let most = (1i32 << width.to_i32()) - 1
+            let curve: view Curve = g.curves[b]
+            let limit = polish_expected(curve, cur_exp, price) + price * t.shape.spare_band
+            let zero = curve.zero
+            for up in [-1i32, 1] {
+                for by in 1..=2 {
+                    let v = original.to_i32() + up * by.to_i32()
+                    if v < 0 || v > most { break }
+                    let e = cur_exp - up * by.to_i32() * shift
+                    if e >= zero {
+                        if up < 0 { break }
+                        continue
+                    }
+                    if polish_expected(curve, e, price) > limit { continue }
+                    let spare = winner ^ 1
+                    let (j, st, d) = code_band(g, t, b, e, table, price, mut buf[spare][0..len])
+                    if j < best {
+                        best = j
+                        next_state[b] = st
+                        next_d[b] = d
+                        chosen = v.to_u8()
+                        found = true
+                        winner = spare
+                    }
+                }
+            }
+            sf[b] = chosen
+        }
+        if found {
+            if !changed {
+                ix = c.ix
+                changed = true
+            }
+            for i in 0..len { ix[start + i] = buf[winner][i] }
+        }
+    }
+    if changed {
+        let d: f32 = 0.0
+        for b in 0..g.layout.nbands { d += next_d[b] }
+        let coding = plan(t.packed, ix, g.layout.long_edges())
+        let bits = coding.bits + scalefactor_bits(g, c)
+        if bits <= MAX_BITS && d + price * bits.to_f32() < old {
+            c.sf = sf
+            c.ix = ix
+            c.coding = coding
+            c.bits = bits
+            c.distortion = d
+            state = next_state
+            d_band = next_d
+        }
+    }
+    c.distortion + price * c.bits.to_f32() < old * 0.9995
+}

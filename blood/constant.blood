@@ -1,0 +1,753 @@
+namespace velvet
+
+priv const CONST_ROUNDS: u64 = 4
+priv const CONST_MAX_ROUNDS: u64 = 6
+priv const CONST_COMB_STACK_POINTS: u64 = 128
+
+@derive(Copy)
+priv struct CombEntry {
+    bits: u64 = 0
+    distortion: f32 = 0.0
+    path: [u64; 4] = [0; 4]
+}
+
+// Total order key matching Rust f32::total_cmp across all IEEE 754 bit patterns:
+// -NaN < -inf < finite negatives < -0.0 < +0.0 < finite positives < +inf < +NaN.
+@inline(always)
+priv fn const_f32_total_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    let mask = if (bits & 0x80000000u32) != 0u32 { 0xffffffffu32 } else { 0x80000000u32 }
+    bits ^ mask
+}
+
+@inline(always)
+priv fn const_abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+// Matches Rust's saturating `f32 as usize` conversion.
+@inline(always)
+priv fn const_f32_to_u64_sat(x: f32) -> u64 {
+    if !(x > 0.0f32) {
+        0
+    } else if x >= 18446744073709551616.0f32 {
+        std.u64.MAX
+    } else {
+        x.to_u64()
+    }
+}
+
+@inline(always)
+priv fn const_div_ceil_8(bits: u64) -> u64 {
+    if bits == 0 { 0 } else { (bits - 1) / 8 + 1 }
+}
+
+@inline(always)
+priv fn const_empty_level() -> Level {
+    Level { ms: false, point: Point { level: 0, bytes: 0, distortion: 0.0 }, choice: [] }
+}
+
+// Equal byte costs and distortions can hide different scalefactors. The first
+// candidate survives pruning, so even the order within a tie is observable.
+// Match the portable reference's unstable sort for the 24- and 48-byte
+// records here (at most 81 entries). Small partitions keep their input order.
+priv fn median_index<T: Copy>(a: [T], i: u64, stride: u64, less: |T, T| -> bool) -> u64 {
+    let j = i + 4 * stride
+    let k = i + 7 * stride
+    let ij = less(a[i], a[j])
+    if ij != less(a[i], a[k]) { i } else if ij == less(a[j], a[k]) { j } else { k }
+}
+
+priv fn order_partition<T: Copy>(mut arr: [T], start: u64, end: u64, has_lower: bool, less: |T, T| -> bool) {
+    let n = end - start
+    let a = arr[start..end]
+    if n <= 32 { return }
+    let step = n / 8
+    let pivot_idx = if n < 64 {
+        median_index(a, 0, step, less)
+    } else {
+        let i = median_index(a, 0, 1, less)
+        let j = median_index(a, step * 4, 1, less)
+        let k = median_index(a, step * 7, 1, less)
+        let ij = less(a[i], a[j])
+        if ij != less(a[i], a[k]) { i } else if ij == less(a[j], a[k]) { j } else { k }
+    }
+    let pivot = arr[start + pivot_idx]
+    let equal = has_lower && !less(arr[start - 1], pivot)
+    arr[start + pivot_idx] = arr[start]
+    let saved = arr[start + 1]
+    let left = 1u64
+    for i in 2..=n {
+        let item = if i == n { saved } else { arr[start + i] }
+        let before = if equal { !less(pivot, item) } else { less(item, pivot) }
+        arr[start + i - 1] = arr[start + left]
+        arr[start + left] = item
+        if before { left += 1 }
+    }
+    arr[start] = arr[start + left - 1]
+    arr[start + left - 1] = pivot
+    if !equal && left > 33 { order_partition(mut arr, start, start + left - 1, has_lower, less) }
+    if n - left > 32 { order_partition(mut arr, start + left, end, !equal, less) }
+}
+
+priv fn order_ties<T: Copy>(mut a: [T], less: |T, T| -> bool) {
+    let n = a.len()
+    if n <= 32 { return }
+    let descending = less(a[1], a[0])
+    for i in 2..n {
+        if less(a[i], a[i - 1]) != descending {
+            order_partition(mut a, 0, n, false, less)
+            return
+        }
+    }
+    // A fully sorted or strictly decreasing run needs no tie adjustment.
+}
+
+priv fn const_sort_comb_entries(mut arr: [CombEntry]) {
+    let n = arr.len()
+    if n > 32 {
+        order_ties(mut arr) { a, b =>
+            a.bits < b.bits || (a.bits == b.bits && const_f32_total_key(a.distortion) < const_f32_total_key(b.distortion))
+        }
+    }
+    for i in 1..n {
+        let key = arr[i]
+        let key_d = const_f32_total_key(key.distortion)
+        let j = i
+        while j > 0 {
+            let prev = arr[j - 1]
+            let prev_d = const_f32_total_key(prev.distortion)
+            if prev.bits > key.bits || (prev.bits == key.bits && prev_d > key_d) {
+                arr[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        if j != i {
+            arr[j] = key
+        }
+    }
+}
+
+priv fn const_sort_point_order(points: [Point], mut order: [u64]) {
+    let n = order.len()
+    for i in 1..n {
+        let key_idx = order[i]
+        let key_pt = points[key_idx]
+        let key_d = const_f32_total_key(key_pt.distortion)
+        let j = i
+        while j > 0 {
+            let prev_idx = order[j - 1]
+            let prev_pt = points[prev_idx]
+            let prev_d = const_f32_total_key(prev_pt.distortion)
+            if prev_pt.bytes > key_pt.bytes || (prev_pt.bytes == key_pt.bytes && prev_d > key_d) {
+                order[j] = prev_idx
+                j -= 1
+            } else {
+                break
+            }
+        }
+        if j != i {
+            order[j] = key_idx
+        }
+    }
+}
+
+priv fn const_remove_point_level(mut pts: Vec<Point>, target: u64) {
+    let w: u64 = 0
+    for r in 0..pts.len() {
+        let pt = pts[r]
+        if pt.level != target {
+            if w != r { pts[w] = pt }
+            w += 1
+        }
+    }
+    pts.truncate(w)
+}
+
+priv fn const_remove_tried_level(mut t: Vec<Level>, target: u64) {
+    let w: u64 = 0
+    for r in 0..t.len() {
+        if t[r].point.level != target {
+            if w != r { std.Vec.swap(mut t, w, r) }
+            w += 1
+        }
+    }
+    t.truncate(w)
+}
+
+priv fn const_prune_points(mut pts: Vec<Point>) {
+    let n = pts.len()
+    if n > 32 {
+        order_ties(mut pts.items.slice_mut(0, n)) { a, b =>
+            a.bytes < b.bytes || (a.bytes == b.bytes && const_f32_total_key(a.distortion) < const_f32_total_key(b.distortion))
+        }
+    }
+    for i in 1..n {
+        let key = pts[i]
+        let key_d = const_f32_total_key(key.distortion)
+        let j = i
+        while j > 0 {
+            let prev = pts[j - 1]
+            let prev_d = const_f32_total_key(prev.distortion)
+            if prev.bytes > key.bytes || (prev.bytes == key.bytes && prev_d > key_d) {
+                pts[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        if j != i {
+            pts[j] = key
+        }
+    }
+    let best_d = std.f32.INFINITY
+    let first = true
+    let w: u64 = 0
+    for r in 0..n {
+        let pt = pts[r]
+        if pt.level == LEVELS - 1 || pt.distortion < best_d || (!std.f32.is_finite(best_d) && first) {
+            if pt.distortion < best_d {
+                best_d = pt.distortion
+            }
+            first = false
+            if w != r { pts[w] = pt }
+            w += 1
+        }
+    }
+    pts.truncate(w)
+}
+
+priv fn const_fill_guesses(a: Analysis, cur_bias: f32, has_near: bool, near_level: u64, mut pts: Vec<Point>) {
+    pts.clear()
+    let start = a.lowest
+    if start < LEVELS {
+        for level_idx in start..LEVELS {
+            if level_idx == LEVELS - 1 || !has_near || const_abs_diff_u64(near_level, level_idx) <= 5 {
+                let g = a.guess[level_idx]
+                let bits = if level_idx == LEVELS - 1 { 0.0f32 } else { g.bits + cur_bias }
+                let clamped = std.f32.max(bits, 0.0f32)
+                pts.push(Point {
+                    level: level_idx,
+                    bytes: const_f32_to_u64_sat(clamped) / 8,
+                    distortion: g.distortion,
+                })
+            }
+        }
+    }
+    const_prune_points(mut pts)
+}
+
+priv fn const_comb_expand_ms(
+    tried: [Level],
+    parts: u64,
+    near_idx: [u64; 3],
+    near_len: u64,
+    ms: bool,
+    mut points: Vec<Point>,
+    mut out_paths: Vec<[u64; 4]>,
+) {
+    let count: u64 = 0
+    for ni in 0..near_len {
+        if tried[near_idx[ni]].ms == ms { count += 1 }
+    }
+    if count < 2 {
+        return
+    }
+    let buf_a = [CombEntry {}; 81]
+    let buf_b = [CombEntry {}; 81]
+    buf_a[0] = CombEntry { bits: 0, distortion: 0.0f32, path: [0; 4] }
+    let partial_len: u64 = 1
+    let use_a = true
+    for k in 0..parts {
+        let next_len: u64 = 0
+        for ni in 0..near_len {
+            let idx = near_idx[ni]
+            if tried[idx].ms != ms { continue }
+            let c = tried[idx].choice[k]
+            for pi in 0..partial_len {
+                let entry = if use_a { buf_a[pi] } else { buf_b[pi] }
+                let path = entry.path
+                path[k] = idx
+                let item = CombEntry {
+                    bits: entry.bits + c.bits,
+                    distortion: entry.distortion + c.distortion,
+                    path,
+                }
+                if use_a {
+                    buf_b[next_len] = item
+                } else {
+                    buf_a[next_len] = item
+                }
+                next_len += 1
+            }
+        }
+        if use_a {
+            const_sort_comb_entries(mut buf_b[0..next_len])
+        } else {
+            const_sort_comb_entries(mut buf_a[0..next_len])
+        }
+        let best = std.f32.INFINITY
+        let w: u64 = 0
+        for r in 0..next_len {
+            let item = if use_a { buf_b[r] } else { buf_a[r] }
+            if item.distortion >= best { continue }
+            best = item.distortion
+            if w != r {
+                if use_a { buf_b[w] = item } else { buf_a[w] = item }
+            }
+            w += 1
+        }
+        partial_len = w
+        use_a = !use_a
+    }
+    for pi in 0..partial_len {
+        let item = if use_a { buf_a[pi] } else { buf_b[pi] }
+        let bytes = const_div_ceil_8(item.bits)
+        let dominated = for j in 0..points.len() {
+            let pt = points[j]
+            if pt.bytes <= bytes && pt.distortion <= item.distortion {
+                break true
+            }
+        } else {
+            false
+        }
+        if dominated { continue }
+        points.push(Point {
+            level: tried[item.path[0]].point.level,
+            bytes,
+            distortion: item.distortion,
+        })
+        out_paths.push(item.path)
+    }
+}
+
+priv fn const_comb_prune_stack(mut points: Vec<Point>, mut out_paths: Vec<[u64; 4]>, start: u64) {
+    let plen = points.len()
+    let order = [0u64; 128]
+    for i in 0..plen { order[i] = i }
+    const_sort_point_order(points.view_of(), mut order[0..plen])
+    let kept_pts = [Point { level: 0, bytes: 0, distortion: 0.0 }; 128]
+    let kept_paths = [[0u64; 4]; 128]
+    let best_d = std.f32.INFINITY
+    let kw: u64 = 0
+    for oi in 0..plen {
+        let idx = order[oi]
+        let pt = points[idx]
+        if pt.distortion < best_d || (!std.f32.is_finite(best_d) && kw == 0) {
+            best_d = pt.distortion
+            kept_pts[kw] = pt
+            kept_paths[kw] = out_paths[start + idx]
+            kw += 1
+        }
+    }
+    points.clear()
+    out_paths.truncate(start)
+    for j in 0..kw {
+        points.push(kept_pts[j])
+        out_paths.push(kept_paths[j])
+    }
+}
+
+priv fn const_comb_prune_heap(mut points: Vec<Point>, mut out_paths: Vec<[u64; 4]>, start: u64) {
+    let plen = points.len()
+    let order = Vec.with_capacity(plen)
+    for i in 0..plen { order.push(i) }
+    const_sort_point_order(points.view_of(), mut order.items.slice_mut(0, plen))
+    let kept_pts = Vec.with_capacity(plen)
+    let kept_paths = Vec.with_capacity(plen)
+    let best_d = std.f32.INFINITY
+    for oi in 0..plen {
+        let idx = order[oi]
+        let pt = points[idx]
+        if pt.distortion < best_d || (!std.f32.is_finite(best_d) && kept_pts.is_empty()) {
+            best_d = pt.distortion
+            kept_pts.push(pt)
+            kept_paths.push(out_paths[start + idx])
+        }
+    }
+    points.clear()
+    out_paths.truncate(start)
+    for j in 0..kept_pts.len() {
+        points.push(kept_pts[j])
+        out_paths.push(kept_paths[j])
+    }
+}
+
+// Appends this frame's path table to `out_paths` starting at its entry length,
+// reusing `points` and zero-allocating scratch arrays for the common <= 128 point case.
+priv fn combinations_into(
+    tried: [Level],
+    center: u64,
+    mut points: Vec<Point>,
+    mut out_paths: Vec<[u64; 4]>,
+) {
+    let start = out_paths.len()
+    let parts = tried[0].choice.len()
+    points.clear()
+    for i in 0..tried.len() {
+        points.push(tried[i].point)
+        out_paths.push([i; 4])
+    }
+    // Single-pass top-3 selection matching stable insertion sort + truncate(3).
+    let near_idx = [0u64; 3]
+    let near_key = [std.u64.MAX; 3]
+    let near_len: u64 = 0
+    for i in 0..tried.len() {
+        let lvl = tried[i].point.level
+        if lvl == LEVELS - 1 { continue }
+        let key = const_abs_diff_u64(lvl, center)
+        if near_len < 3 {
+            let pos = near_len
+            while pos > 0 && key < near_key[pos - 1] {
+                near_key[pos] = near_key[pos - 1]
+                near_idx[pos] = near_idx[pos - 1]
+                pos -= 1
+            }
+            near_key[pos] = key
+            near_idx[pos] = i
+            near_len += 1
+        } else if key < near_key[2] {
+            let pos: u64 = 2
+            while pos > 0 && key < near_key[pos - 1] {
+                near_key[pos] = near_key[pos - 1]
+                near_idx[pos] = near_idx[pos - 1]
+                pos -= 1
+            }
+            near_key[pos] = key
+            near_idx[pos] = i
+        }
+    }
+    if near_len < 2 {
+        return
+    }
+    const_comb_expand_ms(tried, parts, near_idx, near_len, false, mut points, mut out_paths)
+    const_comb_expand_ms(tried, parts, near_idx, near_len, true, mut points, mut out_paths)
+    if points.len() <= CONST_COMB_STACK_POINTS {
+        const_comb_prune_stack(mut points, mut out_paths, start)
+    } else {
+        const_comb_prune_heap(mut points, mut out_paths, start)
+    }
+}
+
+/// A frame can spend different amounts on its two granules and on each
+/// channel. Reuse choices from the three nearest measured prices. They must
+/// agree on stereo mode, and the byte boundary comes only after the last part.
+/// Keep the indices until allocation is done, since each Choice owns 576 lines.
+priv fn combinations(tried: [Level], center: u64, mut points: Vec<Point>) -> Vec<[u64; 4]> {
+    let paths: Vec<[u64; 4]> = Vec.with_capacity(tried.len())
+    combinations_into(tried, center, mut points, mut paths)
+    paths
+}
+
+// Separate read-only helper so `std.tasks.for_n_bounded` never captures `mut` params.
+priv fn const_run_levels(
+    s: Shared,
+    ahead: [Analysis],
+    new_idx: [u64],
+    want: [u64],
+) -> Vec<Level> needs { std.tasks.Tasks } {
+    let n = new_idx.len()
+    if n == 0 { return [] }
+    let conc = std.num.max(s.threads, 1)
+    if conc <= 1 || n <= 1 {
+        let out = Vec.with_capacity(n)
+        for k in 0..n {
+            let idx = new_idx[k]
+            out.push(level(s, ahead[idx], s.prices[want[idx]], true))
+        }
+        return out
+    }
+    std.tasks.for_n_bounded(n, conc) { k =>
+        let idx = new_idx[k]
+        level(s, ahead[idx], s.prices[want[idx]], true)
+    }
+}
+
+
+// Each worker owns the curves it extends. Use the serial implementation
+// so the noise estimates and the ordering of sums stay identical.
+priv fn const_run_reanalyze(s: Shared, ahead: [Analysis], re_idx: [u64]) -> Vec<Analysis> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(re_idx.len(), s.threads) { k =>
+        let frame = ahead[re_idx[k]].clone()
+        reanalyze(s, mut frame)
+        frame
+    }
+}
+
+priv fn const_run_combinations(s: Shared, tried: [Vec<Level>], want: [u64], chunk: u64) -> Vec<(Vec<Point>, Vec<[u64; 4]>)> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(chunk, s.threads) { i =>
+        let pts: Vec<Point> = Vec.with_capacity(tried[i].len() * 4)
+        let paths: Vec<[u64; 4]> = Vec.with_capacity(tried[i].len() * 4)
+        combinations_into(tried[i].view_of(), want[i], mut pts, mut paths)
+        (pts, paths)
+    }
+}
+
+/// Levels of the chunk at a constant bitrate.
+priv fn constant(
+    s: Shared,
+    p: Packer,
+    mut ahead: [Analysis],
+    first: u64,
+    kbps: u32,
+    chunk: u64,
+    mut lowest: u64,
+    mut bias: f32,
+    mut res_scratch: ReservoirScratch,
+) -> Vec<Level> needs { std.tasks.Tasks } {
+    let known = ahead.len()
+    if known == 0 {
+        return []
+    }
+    let reservoir = p.reservoir(kbps)
+    let capacity = Vec.with_capacity(known)
+    for f in first..(first + known) {
+        capacity.push(p.room(kbps, p.padding(f)))
+    }
+    let points: Vec<Vec<Point>> = Vec.with_capacity(known)
+    for i in 0..known {
+        let pts: Vec<Point> = Vec.with_capacity(LEVELS)
+        const_fill_guesses(ahead[i], bias, false, 0, mut pts)
+        points.push(move pts)
+    }
+    let tried: Vec<Vec<Level>> = Vec.with_capacity(chunk)
+    for _ in 0..chunk {
+        let empty: Vec<Level> = []
+        tried.push(move empty)
+    }
+    let want: Vec<u64> = Vec.with_capacity(known)
+    let new_idx: Vec<u64> = Vec.with_capacity(chunk)
+    let real: Vec<u64> = []
+    let chosen: Vec<u64> = []
+    let round: u64 = 0
+    loop {
+        chosen = allocate_frames_with(points.view_of(), capacity.view_of(), p.held, reservoir, mut res_scratch)
+        want.clear()
+        for i in 0..known {
+            want.push(points[i][chosen[i]].level)
+        }
+        if round < 2 {
+            new_idx.clear()
+            for i in 0..known {
+                if ahead[i].lowest > 0 && want[i] <= ahead[i].lowest + 1 {
+                    new_idx.push(i)
+                }
+            }
+            if !new_idx.is_empty() {
+                if s.threads > 1 && new_idx.len() > 1 {
+                    let updates = const_run_reanalyze(s, ahead, new_idx.view_of())
+                    for k in 0..new_idx.len() {
+                        let i = new_idx[k]
+                        std.mem.swap(mut ahead[i], mut updates[k])
+                        const_fill_guesses(ahead[i], bias, false, 0, mut points[i])
+                        if i < chunk { tried[i].clear() }
+                    }
+                } else {
+                    for k in 0..new_idx.len() {
+                        let i = new_idx[k]
+                        reanalyze(s, mut ahead[i])
+                        const_fill_guesses(ahead[i], bias, false, 0, mut points[i])
+                        if i < chunk { tried[i].clear() }
+                    }
+                }
+                round += 1
+                continue
+            }
+        }
+        // If the first estimate chose silence, there is no measured level to
+        // back off from. Start near the other frames, even when all estimates
+        // exceed the budget. The empty point stays available for feasibility.
+        let need_typical = for i in 0..chunk {
+            if want[i] == LEVELS - 1 && tried[i].is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        let typical: u64 = LEVELS / 2
+        if need_typical {
+            real.clear()
+            for i in 0..known {
+                let l = want[i]
+                if l < LEVELS - 1 {
+                    real.push(l)
+                }
+            }
+            if !real.is_empty() {
+                let rlen = real.len()
+                let mid = rlen / 2
+                std.slice.sort_u64(mut real.items.slice_mut(0, rlen))
+                typical = real[mid]
+            }
+        }
+        for i in 0..chunk {
+            if want[i] == LEVELS - 1 {
+                let has_real = false
+                let max_real: u64 = 0
+                for j in 0..tried[i].len() {
+                    let tl = tried[i][j].point.level
+                    if tl < LEVELS - 1 {
+                        if !has_real || tl > max_real {
+                            max_real = tl
+                            has_real = true
+                        }
+                    }
+                }
+                if has_real {
+                    if max_real < LEVELS - 2 {
+                        want[i] = std.num.min(max_real + 2, LEVELS - 2)
+                    }
+                } else if tried[i].is_empty() {
+                    want[i] = std.num.max(typical, ahead[i].lowest)
+                }
+            }
+        }
+        new_idx.clear()
+        for i in 0..chunk {
+            let w = want[i]
+            let seen = for j in 0..tried[i].len() {
+                if tried[i][j].point.level == w {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !seen {
+                new_idx.push(i)
+            }
+        }
+        if new_idx.is_empty() {
+            break
+        }
+        let levels_run = const_run_levels(s, ahead, new_idx.view_of(), want.view_of())
+        let miss: f32 = 0.0f32
+        for k in 0..new_idx.len() {
+            let i = new_idx[k]
+            let l = std.mem.replace(mut levels_run[k], const_empty_level())
+            // correct what is expected of the other levels
+            let l_level = l.point.level
+            let g = ahead[i].guess[l_level]
+            let more = (l.point.bytes.to_f32() * 8.0f32 - 4.0f32) - g.bits
+            let ratio = l.point.distortion / std.f32.max(g.distortion, 1e-20f32)
+            miss += more
+            const_remove_tried_level(mut tried[i], l_level)
+            tried[i].push(move l)
+            if l_level < LEVELS - 1 && std.f32.is_finite(ratio) && round < CONST_MAX_ROUNDS {
+                const_fill_guesses(ahead[i], more, true, l_level, mut points[i])
+                // The distortion of silence is known exactly.
+                for j in 0..points[i].len() {
+                    if points[i][j].level != LEVELS - 1 {
+                        points[i][j].distortion *= ratio
+                    }
+                }
+            }
+            for j in 0..tried[i].len() {
+                let tp = tried[i][j].point
+                const_remove_point_level(mut points[i], tp.level)
+                points[i].push(tp)
+            }
+            const_prune_points(mut points[i])
+        }
+        if new_idx.len() == chunk && chunk > 0 {
+            bias = miss / chunk.to_f32()
+            for i in chunk..known {
+                const_fill_guesses(ahead[i], bias, true, want[i], mut points[i])
+            }
+        }
+        round += 1
+        let has_empty = if round < CONST_MAX_ROUNDS {
+            for i in 0..chunk {
+                if want[i] == LEVELS - 1 {
+                    break true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if round >= CONST_ROUNDS && !has_empty {
+            // settle for what is known; the last level needs no search
+            for i in 0..chunk {
+                let w: u64 = 0
+                let plen = points[i].len()
+                let tlen = tried[i].len()
+                for r in 0..plen {
+                    let pt = points[i][r]
+                    let keep = pt.level == LEVELS - 1
+                    if !keep {
+                        for j in 0..tlen {
+                            if tried[i][j].point.level == pt.level {
+                                keep = true
+                                break
+                            }
+                        }
+                    }
+                    if keep {
+                        if w != r { points[i][w] = pt }
+                        w += 1
+                    }
+                }
+                points[i].truncate(w)
+            }
+        }
+    }
+    // Reuse `want` as `levels` to avoid another allocation.
+    want.clear()
+    for i in 0..known {
+        want.push(points[i][chosen[i]].level)
+    }
+    // The estimated lookahead remains in points[chunk..]. For the frames
+    // being written, offer the allocator only actual, measured choices.
+    let all_paths: Vec<[u64; 4]> = Vec.with_capacity(chunk * 8)
+    let path_offsets: Vec<u64> = Vec.with_capacity(chunk + 1)
+    path_offsets.push(0)
+    if s.threads > 1 && chunk > 1 {
+        let comb_res = const_run_combinations(s, tried.view_of(), want.view_of(), chunk)
+        for i in 0..chunk {
+            points[i] = std.mem.take(mut comb_res[i].0)
+            let ps = std.mem.take(mut comb_res[i].1)
+            all_paths.append_move(move ps)
+            path_offsets.push(all_paths.len())
+        }
+    } else {
+        for i in 0..chunk {
+            combinations_into(tried[i].view_of(), want[i], mut points[i], mut all_paths)
+            path_offsets.push(all_paths.len())
+        }
+    }
+    let selected = allocate_frames_with(points.view_of(), capacity.view_of(), p.held, reservoir, mut res_scratch)
+    let n = 2 * s.channels
+    let picks: Vec<Level> = Vec.with_capacity(chunk)
+    for i in 0..chunk {
+        let sel = selected[i]
+        let path = all_paths[path_offsets[i] + sel]
+        let point = points[i][sel]
+        want[i] = point.level
+        let p0 = path[0]
+        let same = for k in 1..n {
+            if path[k] != p0 {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            let lvl = std.mem.replace(mut tried[i][p0], const_empty_level())
+            lvl.point = point
+            picks.push(move lvl)
+        } else {
+            let ms = tried[i][p0].ms
+            let choice: Vec<Choice> = Vec.with_capacity(n)
+            for k in 0..n {
+                choice.push(tried[i][path[k]].choice[k])
+            }
+            picks.push(Level { ms, point, choice })
+        }
+    }
+    std.slice.sort_u64(mut want.items.slice_mut(0, known))
+    lowest = want[known / 20].saturating_sub(2)
+    picks
+}

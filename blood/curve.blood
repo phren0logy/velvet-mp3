@@ -1,0 +1,846 @@
+namespace velvet
+
+// Keep four running sums, then reduce them left to right. A tree reduction
+// here can change the winning step, even if the individual terms match.
+@inline(always)
+priv fn curve_sum(v: simd<f32, 4>) -> f32 {
+    v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3)
+}
+
+@overflow(wrap)
+priv fn curve_roots(xs: [f32], mut roots: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let a = std.simd.f32x8.load_slice(xs, i).sqrt()
+        (a * a.sqrt()).store_slice(mut roots, i)
+        i += 8
+    }
+    while i < xs.len() {
+        let a = xs[i].sqrt()
+        roots[i] = a * a.sqrt()
+        i += 1
+    }
+}
+
+priv fn measure(mut g: Granule, t: Tables, floor: f32, target: Option<f32>, hi: Option<f32>) {
+    let n = g.layout.nbands
+    curve_roots(g.abs_x[0..g.layout.edges[n]], mut g.root)
+    curve_roots(g.peak_x[0..n], mut g.peak_root)
+    let curves = Vec.filled(n, Curve {})
+    for b in 0..n {
+        curve_into(g, t, b, floor, target, hi, mut curves[b])
+        lift_curve(g, t, b, mut curves[b], target, hi)
+    }
+    g.curves = move curves
+}
+
+priv fn extend_measure(mut g: Granule, t: Tables, floor: f32, hi: Option<f32>) {
+    if g.curves.is_empty() {
+        measure(mut g, t, floor, .None, hi)
+        return
+    }
+    let curves = std.mem.take(mut g.curves)
+    for b in 0..std.num.min(g.layout.nbands, curves.len()) {
+        if g.peak_x[b] <= 1e-12 { continue }
+        let width = curves[b].width
+        let threshold = if hi is .Some(p) { 24.0 * p * width } else { std.f32.MAX }
+        if !g.airy[b] && curves[b].d[STEPS - 1] <= threshold {
+            // All existing steps are exact and unaffected by treble lifting.
+            let empty: Option<f32> = .None
+            curve_finer(g, t, b, floor * width, mut curves[b], mut empty)
+        } else {
+            curve_into(g, t, b, floor, .None, hi, mut curves[b])
+            lift_curve(g, t, b, mut curves[b], .None, hi)
+        }
+    }
+    g.curves = move curves
+}
+
+// SIMD bitmask puts the first line in bit 0. The Huffman quad table
+// puts it in bit 3. Reverse the indices once, outside the hot loop.
+priv const CURVE_QUADS: [u32; 16] = [
+    PAIR_QUAD1[0], PAIR_QUAD1[8], PAIR_QUAD1[4], PAIR_QUAD1[12],
+    PAIR_QUAD1[2], PAIR_QUAD1[10], PAIR_QUAD1[6], PAIR_QUAD1[14],
+    PAIR_QUAD1[1], PAIR_QUAD1[9], PAIR_QUAD1[5], PAIR_QUAD1[13],
+    PAIR_QUAD1[3], PAIR_QUAD1[11], PAIR_QUAD1[7], PAIR_QUAD1[15]
+]
+
+@inline(always) @overflow(wrap)
+priv fn curve_binary(xs: [f32], roots: [f32], lengths: [u8], step: f32, inv: f32, bias: f32) -> (f32, f32, u32) {
+    let ls = lengths[0..256]
+    let rs = roots[0..xs.len()]
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let step4 = std.simd.f32x4.splat(step)
+    let square = std.simd.f32x4.splat(step * step)
+    let inv4 = std.simd.f32x4.splat(inv)
+    let bias4 = std.simd.f32x4.splat(bias)
+    let noise = zero
+    let left = zero
+    let packed: u32 = 0
+    let i: u64 = 0
+    // Two quads share the multiply and compare. Keep separate lane
+    // additions in the original order so the sum still rounds twice.
+    while i + 8 <= xs.len() {
+        let mask = std.simd.f32x8.load_slice(rs, i) * x8(inv) + x8(bias) >= x8(1.0)
+        let y = std.simd.f32x8.select(mask, x8(step), x8(0.0))
+        let delta = std.simd.f32x8.load_slice(xs, i) - y
+        let errors = delta * delta
+        let energies = std.simd.f32x8.select(mask, x8(step * step), x8(0.0))
+        noise = noise + std.simd.f32x4.from_array([errors.lane(0), errors.lane(1), errors.lane(2), errors.lane(3)]) + std.simd.f32x4.from_array([errors.lane(4), errors.lane(5), errors.lane(6), errors.lane(7)])
+        left = left + std.simd.f32x4.from_array([energies.lane(0), energies.lane(1), energies.lane(2), energies.lane(3)]) + std.simd.f32x4.from_array([energies.lane(4), energies.lane(5), energies.lane(6), energies.lane(7)])
+        let bits = mask.bitmask().to_u64()
+        packed += CURVE_QUADS[bits & 15] + CURVE_QUADS[(bits >> 4) & 15]
+        i += 8
+    }
+    if i + 4 <= xs.len() {
+        let mask = std.simd.f32x4.load_slice(rs, i) * inv4 + bias4 >= one
+        let y = std.simd.f32x4.select(mask, step4, zero)
+        let delta = std.simd.f32x4.load_slice(xs, i) - y
+        noise = noise + delta * delta
+        left = left + std.simd.f32x4.select(mask, square, zero)
+        packed += CURVE_QUADS[mask.bitmask().to_u64() & 15]
+        i += 4
+    }
+    let bits = packed & 0xffff
+    if i == xs.len() {
+        bits = std.num.min(bits, packed >> 16)
+    } else if i + 2 <= xs.len() {
+        // A trailing pair prevents using the quad count.
+        let c0: u64 = if rs[i] * inv + bias >= 1.0 { 1 } else { 0 }
+        let c1: u64 = if rs[i + 1] * inv + bias >= 1.0 { 1 } else { 0 }
+        let y0 = if c0 != 0 { step } else { 0.0 }
+        let y1 = if c1 != 0 { step } else { 0.0 }
+        let d0 = xs[i] - y0
+        let d1 = xs[i + 1] - y1
+        noise = noise + std.simd.f32x4.from_array([d0 * d0, d1 * d1, 0.0, 0.0])
+        left = left + std.simd.f32x4.from_array([y0 * y0, y1 * y1, 0.0, 0.0])
+        bits += ls[((c0 << 4) | c1) & 255].to_u32()
+    }
+    (curve_sum(noise), curve_sum(left), bits)
+}
+
+// Specialized f32x4 small-book kernel: zero escape branches, 64B POW43_SMALL table, pre-sliced bounds.
+@inline(always) @overflow(wrap)
+priv fn curve_pairs_small(xs: [f32], roots: [f32], lengths: [u8], step: f32, inv: f32, bias: f32) -> (f32, f32, u32) {
+    let n = xs.len()
+    let rs = roots[0..n]
+    let ls = lengths[0..256]
+    let inv4 = std.simd.f32x4.splat(inv)
+    let bias4 = std.simd.f32x4.splat(bias)
+    let step4 = std.simd.f32x4.splat(step)
+    let magic4 = x4(8388608.0)
+    let mask4 = std.simd.u32x4.splat(15)
+    let noise = std.simd.f32x4.splat(0.0)
+    let left = noise
+    let bits: u32 = 0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let values = std.simd.f32x4.load_slice(rs, i) * inv4 + bias4
+        let whole = std.simd.f32x4.from_array([
+            values.lane(0).floor(), values.lane(1).floor(),
+            values.lane(2).floor(), values.lane(3).floor()
+        ])
+        let codes = (whole + magic4).to_bits() & mask4
+        let c0 = codes.lane(0).to_u64() & 15
+        let c1 = codes.lane(1).to_u64() & 15
+        let c2 = codes.lane(2).to_u64() & 15
+        let c3 = codes.lane(3).to_u64() & 15
+        let y = std.simd.f32x4.from_array([
+            POW43_SMALL[c0], POW43_SMALL[c1], POW43_SMALL[c2], POW43_SMALL[c3]
+        ]) * step4
+        let delta = std.simd.f32x4.load_slice(xs, i) - y
+        noise = noise + delta * delta
+        left = left + y * y
+        bits += ls[((c0 << 4) | c1) & 255].to_u32() + ls[((c2 << 4) | c3) & 255].to_u32()
+        i += 4
+    }
+    if i + 2 <= n {
+        let c0 = (rs[i] * inv + bias).to_i32().to_u64() & 15
+        let c1 = (rs[i + 1] * inv + bias).to_i32().to_u64() & 15
+        let y0 = POW43_SMALL[c0] * step
+        let y1 = POW43_SMALL[c1] * step
+        let d0 = xs[i] - y0
+        let d1 = xs[i + 1] - y1
+        noise = noise + std.simd.f32x4.from_array([d0 * d0, d1 * d1, 0.0, 0.0])
+        left = left + std.simd.f32x4.from_array([y0 * y0, y1 * y1, 0.0, 0.0])
+        bits += ls[((c0 << 4) | c1) & 255].to_u32()
+    }
+    (curve_sum(noise), curve_sum(left), bits)
+}
+
+@inline(always) @overflow(wrap)
+priv fn curve_pairs_escape(xs: [f32], roots: [f32], lengths: [u8], step: f32, inv: f32, bias: f32, lin: u32) -> (f32, f32, u32) {
+    let n = xs.len()
+    let rs = roots[0..n]
+    let ls = lengths[0..256]
+    let mask = POWERS - 1
+    let inv4 = std.simd.f32x4.splat(inv)
+    let bias4 = std.simd.f32x4.splat(bias)
+    let step4 = std.simd.f32x4.splat(step)
+    let magic4 = x4(8388608.0)
+    let mask4 = std.simd.u32x4.splat(mask.to_u32())
+    let limit = std.simd.u32x4.splat(15)
+    let one4 = std.simd.u32x4.splat(1)
+    let zero4 = std.simd.u32x4.splat(0)
+    let noise = std.simd.f32x4.splat(0.0)
+    let left = noise
+    let bits: u32 = 0
+    let extra = zero4
+    let i: u64 = 0
+    while i + 4 <= n {
+        let values = std.simd.f32x4.load_slice(rs, i) * inv4 + bias4
+        let whole = std.simd.f32x4.from_array([
+            values.lane(0).floor(), values.lane(1).floor(),
+            values.lane(2).floor(), values.lane(3).floor()
+        ])
+        let codes = (whole + magic4).to_bits() & mask4
+        let y = std.simd.f32x4.from_array([
+            POW43_TABLE[codes.lane(0).to_u64() & mask],
+            POW43_TABLE[codes.lane(1).to_u64() & mask],
+            POW43_TABLE[codes.lane(2).to_u64() & mask],
+            POW43_TABLE[codes.lane(3).to_u64() & mask]
+        ]) * step4
+        let delta = std.simd.f32x4.load_slice(xs, i) - y
+        noise = noise + delta * delta
+        left = left + y * y
+        extra = extra + std.simd.u32x4.select(codes >= limit, one4, zero4)
+        codes = codes.min(limit)
+        let a = (codes.lane(0) << 4) | codes.lane(1)
+        let b = (codes.lane(2) << 4) | codes.lane(3)
+        bits += ls[a.to_u64() & 255].to_u32() + ls[b.to_u64() & 255].to_u32()
+        i += 4
+    }
+    bits += extra.reduce_add() * lin
+    if i + 2 <= n {
+        let c0 = (rs[i] * inv + bias).to_i32().to_u64() & mask
+        let c1 = (rs[i + 1] * inv + bias).to_i32().to_u64() & mask
+        let y0 = POW43_TABLE[c0] * step
+        let y1 = POW43_TABLE[c1] * step
+        let d0 = xs[i] - y0
+        let d1 = xs[i + 1] - y1
+        noise = noise + std.simd.f32x4.from_array([d0 * d0, d1 * d1, 0.0, 0.0])
+        left = left + std.simd.f32x4.from_array([y0 * y0, y1 * y1, 0.0, 0.0])
+        if c0 >= 15 { bits += lin }
+        if c1 >= 15 { bits += lin }
+        bits += ls[((std.num.min(c0, 15) << 4) | std.num.min(c1, 15)) & 255].to_u32()
+    }
+    (curve_sum(noise), curve_sum(left), bits)
+}
+
+priv const CURVE_ESCAPE: [u8; 14] = [16, 16, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 23]
+
+// Return noise, reconstructed energy and rate. Cache the empty band's
+// noise so scalar and batched steps can share it. A negative rate means
+// that even the largest Huffman book cannot encode the peak.
+@inline(always) @overflow(wrap)
+priv fn curve_raw(g: Granule, t: Tables, b: u64, e: i32, mut empty: Option<f32>) -> (f32, f32, f32) {
+    let start = g.layout.edges[b]
+    let end = g.layout.edges[b + 1]
+    let xs = g.abs_x[start..end]
+    let roots = g.root[start..end]
+    let bias = t.shape.round
+    let idx = (e + 256).to_u64()
+    let step = t.step[idx]
+    let inv = t.inverse[idx]
+    let peak = (g.peak_root[b] * inv + bias).to_i32()
+    if peak > MAX_VALUE.to_i32() { return (0.0, 0.0, -1.0) }
+    if peak == 0 {
+        let rate = (xs.len() / 4).to_f32()
+        if empty is .Some(n) { return (n, 0.0, rate) }
+        // In an empty band the remainder is accumulated *before* full quads.
+        let full = xs.len() / 4 * 4
+        let tail = std.simd.f32x4.from_array([
+            if full < xs.len() { xs[full] } else { 0.0 },
+            if full + 1 < xs.len() { xs[full + 1] } else { 0.0 },
+            if full + 2 < xs.len() { xs[full + 2] } else { 0.0 },
+            0.0
+        ])
+        let noise = tail * tail
+        let i: u64 = 0
+        while i < full {
+            let ax = std.simd.f32x4.load_slice(xs, i)
+            noise = noise + ax * ax
+            i += 4
+        }
+        let n = curve_sum(noise)
+        empty = .Some(n)
+        return (n, 0.0, rate)
+    }
+    let (noise, energy, bits) = if peak == 1 {
+        curve_binary(xs, roots, t.packed.len_sign[HUFF_BOOK[1].to_u64()], step, inv, bias)
+    } else if peak <= 15 {
+        let table: u64 = match peak {
+            2 => 2
+            3 => 6
+            4 | 5 => 8
+            6 | 7 => 11
+            _ => 13
+        }
+        curve_pairs_small(xs, roots, t.packed.len_sign[HUFF_BOOK[table].to_u64()], step, inv, bias)
+    } else {
+        let bits = 16 - (peak - 15).to_u16().leading_zeros()
+        let lin = LINBITS[CURVE_ESCAPE[std.num.min(bits.to_u64(), 13)].to_u64()].to_u32()
+        curve_pairs_escape(xs, roots, t.packed.len_sign[HUFF_BOOK[16].to_u64()], step, inv, bias, lin)
+    }
+    (noise, energy, bits.to_f32())
+}
+
+@inline(never)
+priv fn eval_step(g: Granule, t: Tables, b: u64, e: i32, mut empty: Option<f32>) -> (f32, f32) {
+    let (noise, energy, bits) = curve_raw(g, t, b, e, mut empty)
+    if bits < 0.0 { return (0.0, -1.0) }
+    (distortion(g.weight[b], noise, energy), bits)
+}
+
+@inline(always)
+priv fn estimate_step(w: Weight, zero: i32, width: f32, energy: f32, target_d: f32) -> u64 {
+    if w.scale > 0.0 && w.matter > 0.0 && w.noise > 0.0 && energy > 1e-20 {
+        let target = (target_d / (w.scale * w.matter)).max(1e-30)
+        let logs = fast_log2_x8(std.simd.f32x8.from_array([target, w.noise, width, energy, 1.0, 1.0, 1.0, 1.0]))
+        let log_noise = logs.lane(0) / w.power - logs.lane(1)
+        let base = -2.7563f32 + 0.75 * logs.lane(2) + 0.25 * logs.lane(3)
+        let e = ((8.0f32 / 3.0) * (log_noise - base)).round().to_i32()
+        let delta = std.num.clamp(zero - e, 1, STEPS.to_i32() - 1)
+        return STEPS - 1 - delta.to_u64()
+    }
+    STEPS - 1
+}
+
+@inline(always)
+priv fn curve_distort8(w: Weight, noise: [f32; 8], energy: [f32; 8]) -> [f32; 8] {
+    let lost = if w.energy == 0.0 {
+        x8(0.0)
+    } else {
+        std.simd.f32x8.max(x8(1.0) - std.simd.f32x8.from_array(energy) * x8(w.energy), x8(0.0))
+    }
+    let n = std.simd.f32x8.from_array(noise) * x8(w.noise)
+    let error = if w.power == 1.0 { n } else { fast_exp2_x8(x8(w.power) * fast_log2_x8(n)) }
+    (x8(w.scale) * (x8(w.matter) * error + x8(w.loss) * (lost * lost))).to_array()
+}
+
+
+// Byte swizzles use the same 16 entries in both halves of the vector.
+// Derive all three tables from the same code lengths as the scalar path.
+priv fn binary_costs(shift: u32) -> [u8; 32] {
+    let result = [0u8; 32]
+    for i in 0..32 { result[i] = (PAIR_QUAD1[i % 16] >> shift).to_u8() }
+    result
+}
+
+priv fn binary_tail_costs() -> [u8; 32] {
+    let result = [0u8; 32]
+    for i in 0..32 {
+        let k = i % 16
+        if k < 4 {
+            result[i] = HUFF_LEN[1][(k / 2) * 16 + k % 2] + (k / 2 + k % 2).to_u8()
+        }
+    }
+    result
+}
+
+priv const CURVE_PAIR_TBL32: [u8; 32] = binary_costs(0)
+priv const CURVE_QUAD_TBL32: [u8; 32] = binary_costs(16)
+priv const CURVE_PAIR2_TBL32: [u8; 32] = binary_tail_costs()
+
+// Evaluate eight consecutive binary (peak == 1) steps vertically in one pass over xs/roots.
+@inline(always) @overflow(wrap)
+priv fn curve_binary_8(xs: [f32], roots: [f32], step8: simd<f32, 8>, inv8: simd<f32, 8>, bias: f32) -> ([f32; 8], [f32; 8], [f32; 8]) {
+    let n = xs.len()
+    let rs = roots[0..n]
+    let zero8 = x8(0.0)
+    let one8 = x8(1.0)
+    let bias8 = x8(bias)
+    let sq8 = step8 * step8
+    let n0 = zero8
+    let n1 = zero8
+    let n2 = zero8
+    let n3 = zero8
+    let l0 = zero8
+    let l1 = zero8
+    let l2 = zero8
+    let l3 = zero8
+    let uzero = std.simd.u32x8.splat(0)
+    let hi_mask = std.simd.u32x8.splat(0x80808000)
+    let b8 = std.simd.u32x8.splat(8)
+    let b4 = std.simd.u32x8.splat(4)
+    let b2 = std.simd.u32x8.splat(2)
+    let b1 = std.simd.u32x8.splat(1)
+    let pair_tbl = std.simd.u8x32.from_array(CURVE_PAIR_TBL32)
+    let quad_tbl = std.simd.u8x32.from_array(CURVE_QUAD_TBL32)
+    let pair_bits = uzero
+    let quad_bits = uzero
+    let i: u64 = 0
+    while i + 4 <= n {
+        let m0 = x8(rs[i]) * inv8 + bias8 >= one8
+        let m1 = x8(rs[i + 1]) * inv8 + bias8 >= one8
+        let m2 = x8(rs[i + 2]) * inv8 + bias8 >= one8
+        let m3 = x8(rs[i + 3]) * inv8 + bias8 >= one8
+        let d0 = x8(xs[i]) - std.simd.f32x8.select(m0, step8, zero8)
+        let d1 = x8(xs[i + 1]) - std.simd.f32x8.select(m1, step8, zero8)
+        let d2 = x8(xs[i + 2]) - std.simd.f32x8.select(m2, step8, zero8)
+        let d3 = x8(xs[i + 3]) - std.simd.f32x8.select(m3, step8, zero8)
+        n0 = n0 + d0 * d0
+        n1 = n1 + d1 * d1
+        n2 = n2 + d2 * d2
+        n3 = n3 + d3 * d3
+        l0 = l0 + std.simd.f32x8.select(m0, sq8, zero8)
+        l1 = l1 + std.simd.f32x8.select(m1, sq8, zero8)
+        l2 = l2 + std.simd.f32x8.select(m2, sq8, zero8)
+        l3 = l3 + std.simd.f32x8.select(m3, sq8, zero8)
+        let idx = (hi_mask
+            | std.simd.u32x8.select(m0, b8, uzero)
+            | std.simd.u32x8.select(m1, b4, uzero)
+            | std.simd.u32x8.select(m2, b2, uzero)
+            | std.simd.u32x8.select(m3, b1, uzero)).to_u8_bits()
+        pair_bits = pair_bits + std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(pair_tbl, idx))
+        quad_bits = quad_bits + std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(quad_tbl, idx))
+        i += 4
+    }
+    let out_bits = if i == n {
+        std.simd.u32x8.min(pair_bits, quad_bits)
+    } else if i + 2 <= n {
+        let m0 = x8(rs[i]) * inv8 + bias8 >= one8
+        let m1 = x8(rs[i + 1]) * inv8 + bias8 >= one8
+        let d0 = x8(xs[i]) - std.simd.f32x8.select(m0, step8, zero8)
+        let d1 = x8(xs[i + 1]) - std.simd.f32x8.select(m1, step8, zero8)
+        n0 = n0 + d0 * d0
+        n1 = n1 + d1 * d1
+        l0 = l0 + std.simd.f32x8.select(m0, sq8, zero8)
+        l1 = l1 + std.simd.f32x8.select(m1, sq8, zero8)
+        let idx2 = (hi_mask
+            | std.simd.u32x8.select(m0, b2, uzero)
+            | std.simd.u32x8.select(m1, b1, uzero)).to_u8_bits()
+        let p2_tbl = std.simd.u8x32.from_array(CURVE_PAIR2_TBL32)
+        pair_bits + std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(p2_tbl, idx2))
+    } else {
+        pair_bits
+    }
+    ((((n0 + n1) + n2) + n3).to_array(), (((l0 + l1) + l2) + l3).to_array(), out_bits.to_f32().to_array())
+}
+
+// Exact stride-one steps, shared by a fresh CBR measurement and an extension.
+@overflow(wrap)
+priv fn curve_finer(g: Granule, t: Tables, b: u64, floor_n: f32, mut c: Curve, mut empty: Option<f32>) {
+    let w = g.weight[b]
+    let i = c.first
+    // Each lane is a separate step. Keep the four sums within a step
+    // in their original order, then run distortion's polynomials once
+    // for all eight steps. Store only through the first step below floor.
+    // Near the floor it is cheaper to stop after each scalar step.
+    while i >= 8 && c.zero - (STEPS - 1 - i + 8).to_i32() >= -UNITY && c.d[i] >= floor_n * 2.0 {
+        let noise = [0.0f32; 8]
+        let energy = [0.0f32; 8]
+        let rate = [0.0f32; 8]
+        let e = c.zero - (STEPS - 1 - i).to_i32()
+        let idx0 = (e - 1 + 256).to_u64()
+        let idx7 = (e - 8 + 256).to_u64()
+        let bias = t.shape.round
+        let peak_root = g.peak_root[b]
+        let peak0 = (peak_root * t.inverse[idx0] + bias).to_i32()
+        let peak7 = (peak_root * t.inverse[idx7] + bias).to_i32()
+        let start = g.layout.edges[b]
+        let end = g.layout.edges[b + 1]
+        let width = end - start
+        if peak7 == 0 {
+            let (n0, _, r0) = curve_raw(g, t, b, e - 1, mut empty)
+            noise = [n0; 8]
+            rate = [r0; 8]
+        } else if peak7 == 1 && (peak0 == 1 || (width & 3) == 0) {
+            let step8 = lanes_reverse(std.simd.f32x8.load_slice(t.step, idx7))
+            let inv8 = lanes_reverse(std.simd.f32x8.load_slice(t.inverse, idx7))
+            let res8 = curve_binary_8(g.abs_x[start..end], g.root[start..end], step8, inv8, bias)
+            noise = res8.0
+            energy = res8.1
+            rate = res8.2
+        } else {
+            for j in 0..8 {
+                let (n, left, bits) = curve_raw(g, t, b, e - 1 - j.to_i32(), mut empty)
+                noise[j] = n
+                energy[j] = left
+                rate[j] = bits
+            }
+        }
+        let ds = curve_distort8(w, noise, energy)
+        for j in 0..8 {
+            if rate[j] < 0.0 { return }
+            i -= 1
+            c.d[i] = ds[j]
+            c.r[i] = rate[j]
+            c.first = i
+            if ds[j] < floor_n { return }
+        }
+    }
+    while i > 0 {
+        i -= 1
+        let e = c.zero - (STEPS - 1 - i).to_i32()
+        if e < -UNITY || c.d[i + 1] < floor_n { break }
+        let (d, r) = eval_step(g, t, b, e, mut empty)
+        if r < 0.0 { break }
+        c.d[i] = d
+        c.r[i] = r
+        c.first = i
+    }
+}
+
+@derive(Copy)
+priv struct CurveProbes {
+    evaluated: u64
+    empty: Option<f32> = .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn curve_probe(g: Granule, t: Tables, b: u64, mut c: Curve, mut probes: CurveProbes, index: u64) -> (f32, f32) {
+    let i = index & (STEPS - 1)
+    let bit = 1u64 << i
+    if (probes.evaluated & bit) != 0 { return (c.d[i], c.r[i]) }
+    let e = c.zero - (STEPS - 1 - i).to_i32()
+    if e < -UNITY { return (0.0, -1.0) }
+    let (d, r) = eval_step(g, t, b, e, mut probes.empty)
+    if r >= 0.0 {
+        c.d[i] = d
+        c.r[i] = r
+        probes.evaluated |= bit
+    }
+    (d, r)
+}
+
+@overflow(wrap)
+priv fn curve_interpolate(mut c: Curve, lo: u64, hi: u64) {
+    if hi <= lo + 1 { return }
+    let span = (hi - lo).to_f32()
+    let d = c.d[lo]
+    let r = c.r[lo]
+    let dr = (c.r[hi] - r) / span
+    let mult = fast_exp2(fast_log2((c.d[hi] / d.max(1e-30)).max(1e-30)) / span)
+    for i in lo + 1..hi {
+        d *= mult
+        r += dr
+        c.d[i] = d
+        c.r[i] = r
+    }
+}
+
+// VBR knows the price up front. Bracket the minimum with probes three
+// steps apart, then measure its five-step neighborhood exactly.
+@overflow(wrap)
+priv fn curve_vbr(g: Granule, t: Tables, b: u64, floor_n: f32, p: f32, mut c: Curve) {
+    let w = g.weight[b]
+    let guess = estimate_step(w, c.zero, c.width, g.energy[b], 0.72 * c.width * p / w.power)
+    let probes = CurveProbes { evaluated: 1u64 << (STEPS - 1) }
+    let best_i = STEPS - 1
+    let best_j = c.d[STEPS - 1] + p * c.r[STEPS - 1]
+    if c.d[STEPS - 1] < 0.75 * p * c.width {
+        let probe = std.num.clamp(guess, STEPS - 5, STEPS - 2)
+        let (d, r) = curve_probe(g, t, b, mut c, mut probes, probe)
+        if r >= 0.0 && d + p * r >= best_j {
+            c.first = probe
+            c.best_e = c.zero
+            c.best_price = p
+            curve_interpolate(mut c, probe, STEPS - 1)
+            return
+        }
+    }
+    let cur = guess
+    while cur < STEPS - 1 {
+        let (d, r) = curve_probe(g, t, b, mut c, mut probes, cur)
+        if r >= 0.0 {
+            let j = d + p * r
+            if j < best_j {
+                best_j = j
+                best_i = cur
+            }
+            break
+        }
+        cur = std.num.min(cur + 4, STEPS - 1)
+    }
+    let down = cur
+    while down >= 3 {
+        down -= 3
+        let (d, r) = curve_probe(g, t, b, mut c, mut probes, down)
+        if r < 0.0 { break }
+        let j = d + p * r
+        if !(j < best_j) { break }
+        best_j = j
+        best_i = down
+        if d < floor_n { break }
+    }
+    if best_i >= cur {
+        let up = cur
+        while up + 3 < STEPS - 1 {
+            up += 3
+            let (d, r) = curve_probe(g, t, b, mut c, mut probes, up)
+            if r >= 0.0 {
+                let j = d + p * r
+                if !(j < best_j) { break }
+                best_j = j
+                best_i = up
+            }
+        }
+    }
+    let lo = best_i.saturating_sub(2)
+    let hi = std.num.min(best_i + 2, STEPS - 2)
+    // The final five probes no longer depend on one another. Compute
+    // their errors together, then break ties in the original order.
+    let noise = [0.0f32; 8]
+    let energy = [0.0f32; 8]
+    let rates = [-1.0f32; 8]
+    for k in lo..=hi {
+        if (probes.evaluated & (1u64 << k)) != 0 { continue }
+        let e = c.zero - (STEPS - 1 - k).to_i32()
+        if e < -UNITY { continue }
+        let (n, left, bits) = curve_raw(g, t, b, e, mut probes.empty)
+        let lane = (k - lo) & 7
+        noise[lane] = n
+        energy[lane] = left
+        rates[lane] = bits
+    }
+    let ds = curve_distort8(w, noise, energy)
+    let k = hi + 1
+    while k > lo {
+        k -= 1
+        let lane = (k - lo) & 7
+        let bit = 1u64 << k
+        if rates[lane] >= 0.0 {
+            c.d[k] = ds[lane]
+            c.r[k] = rates[lane]
+            probes.evaluated |= bit
+        }
+        if (probes.evaluated & bit) != 0 {
+            let j = c.d[k] + p * c.r[k]
+            if j < best_j {
+                best_j = j
+                best_i = k
+            }
+        }
+    }
+    let mask = probes.evaluated
+    c.first = mask.trailing_zeros()
+    let prev = c.first
+    mask &= mask - 1
+    while mask != 0 {
+        let next = mask.trailing_zeros()
+        mask &= mask - 1
+        if next > prev + 1 { curve_interpolate(mut c, prev, next) }
+        prev = next
+    }
+    c.best_e = c.zero - (STEPS - 1 - best_i).to_i32()
+    c.best_price = p
+}
+
+@overflow(wrap)
+priv fn curve_into(g: Granule, t: Tables, b: u64, floor: f32, target: Option<f32>, hi: Option<f32>, mut c: Curve) {
+    let width = (g.layout.edges[b + 1] - g.layout.edges[b]).to_f32()
+    let peak = g.peak_x[b]
+    let energy = g.energy[b]
+    let zero = if peak > 1e-12 { std.num.clamp((4.0f32 * fast_log2(2.0 * peak)).ceil().to_i32(), -200, 44) } else { -200 }
+    c.zero = zero
+    c.best_e = std.i32.MIN
+    c.best_price = 0.0
+    c.first = STEPS - 1
+    c.width = width
+    c.d[STEPS - 1] = distortion(g.weight[b], energy, 0.0)
+    c.r[STEPS - 1] = width * 0.25
+    if peak <= 1e-12 {
+        c.best_e = zero
+        c.best_price = target ?? 0.0
+        return
+    }
+    let floor_n = floor * width
+    if target is .Some(p) {
+        curve_vbr(g, t, b, floor_n, p, mut c)
+        return
+    }
+
+    // CBR and ABR use stride four above the active price range. Fill the
+    // three skipped distortions with successive geometric midpoints.
+    let empty: Option<f32> = .None
+    let i = STEPS - 1
+    if hi is .Some(p) {
+        let threshold = 24.0 * p * width
+        if c.d[i] > threshold {
+            let limit = estimate_step(g.weight[b], zero, width, energy, threshold)
+            while i >= limit + 4 && c.d[i] > threshold {
+                let next = i - 4
+                let e = zero - (STEPS - 1 - next).to_i32()
+                if e < -UNITY || c.d[i] < floor_n { break }
+                let (d, r) = eval_step(g, t, b, e, mut empty)
+                if r < 0.0 { break }
+                c.d[next] = d
+                c.r[next] = r
+                let mid = (c.d[i] * d).sqrt()
+                c.d[i - 2] = mid
+                c.d[i - 1] = (c.d[i] * mid).sqrt()
+                c.d[i - 3] = (mid * d).sqrt()
+                for k in 1..4 {
+                    let f = k.to_f32() * 0.25
+                    c.r[i - k] = c.r[i] + f * (r - c.r[i])
+                }
+                c.first = next
+                i = next
+            }
+        }
+    }
+    curve_finer(g, t, b, floor_n, mut c, mut empty)
+}
+
+// Vertices of the lower convex hull, starting at the empty band. Store
+// the previous edge as well so popping needs only one vertex load.
+@derive(Copy)
+priv struct CurveVertex {
+    d: f32 = 0.0
+    r: f32 = 0.0
+    dd: f32 = 0.0
+    dr: f32 = 0.0
+}
+
+@inline(always) @overflow(wrap)
+priv fn curve_hull(c: Curve, mut hull: [CurveVertex; 64]) -> u64 {
+    let top = CurveVertex { d: c.d[STEPS - 1], r: c.r[STEPS - 1] }
+    hull[0] = top
+    let n: u64 = 1
+    let k = STEPS - 1
+    let first = c.first
+    while k > first {
+        k -= 1
+        let idx = k & (STEPS - 1)
+        let d = c.d[idx]
+        if d >= top.d { continue }
+        let r = c.r[idx]
+        if r <= top.r {
+            loop {
+                n -= 1
+                if n == 0 { break }
+                top = hull[(n - 1) & (STEPS - 1)]
+                if r > top.r { break }
+            }
+        }
+        let dd = top.d - d
+        let dr = r - top.r
+        while n > 1 && top.dd * dr <= dd * top.dr {
+            n -= 1
+            top = hull[(n - 1) & (STEPS - 1)]
+            dd = top.d - d
+            dr = r - top.r
+        }
+        top = CurveVertex { d: d, r: r, dd: dd, dr: dr }
+        hull[n & (STEPS - 1)] = top
+        n += 1
+    }
+    n
+}
+
+// Prices are ascending. Walk them backwards so each edge is crossed
+// at most once, keeping the coarser step when the price is a tie.
+@inline(never) @overflow(wrap)
+priv fn estimate(g: Granule, prices: [f32], mut out: [(f32, f32)]) {
+    let silent_d: f32 = 0.0
+    let silent_r: f32 = 0.0
+    let hull = [CurveVertex {}; 64]
+    let count = std.num.min(prices.len(), out.len())
+    // One vector per eight adjacent prices. Keep distortion and bits
+    // in separate columns while accumulating the bands in their usual
+    // order. At most 42 prices, with the last vector padded by +infinity.
+    let packets = (count + 7) / 8
+    let costs = [x8(std.f32.INFINITY); 6]
+    let ds = [x8(0.0); 6]
+    let rs = [x8(0.0); 6]
+    for packet in 0..packets {
+        let prices8 = [std.f32.INFINITY; 8]
+        let d = [0.0f32; 8]
+        let r = [0.0f32; 8]
+        for j in 0..std.num.min(8, count - 8 * packet) {
+            let k = 8 * packet + j
+            prices8[j] = prices[k]
+            d[j] = out[k].0
+            r[j] = out[k].1
+        }
+        costs[packet] = std.simd.f32x8.from_array(prices8)
+        ds[packet] = std.simd.f32x8.from_array(d)
+        rs[packet] = std.simd.f32x8.from_array(r)
+    }
+    for b in 0..g.curves.len() {
+        let c: view Curve = g.curves[b]
+        if c.first >= STEPS - 1 {
+            silent_d += c.d[STEPS - 1]
+            silent_r += c.r[STEPS - 1]
+            continue
+        }
+        let n = curve_hull(c, mut hull)
+        if n == 1 {
+            silent_d += hull[0].d
+            silent_r += hull[0].r
+            continue
+        }
+        let i: u64 = 0
+        let current = hull[0]
+        let next = hull[1]
+        let packet = packets
+        while packet > 0 {
+            packet -= 1
+            let price = costs[packet]
+            let p_hi = price.lane(7)
+            while next.dr > 0.0 && next.dd > p_hi * next.dr {
+                i += 1
+                current = next
+                if i >= n - 1 {
+                    next.dd = -1.0
+                    next.dr = 0.0
+                    break
+                }
+                next = hull[(i + 1) & (STEPS - 1)]
+            }
+            let d = x8(current.d)
+            let r = x8(current.r)
+            let p_lo = price.lane(0)
+            let finer = std.simd.boolx8.splat(true)
+            while next.dd > p_lo * next.dr {
+                finer = finer & (x8(next.dd) > price * x8(next.dr))
+                d = std.simd.f32x8.select(finer, x8(next.d), d)
+                r = std.simd.f32x8.select(finer, x8(next.r), r)
+                i += 1
+                current = next
+                if i >= n - 1 {
+                    next.dd = -1.0
+                    next.dr = 0.0
+                    break
+                }
+                next = hull[(i + 1) & (STEPS - 1)]
+            }
+            ds[packet] += d
+            rs[packet] += r
+        }
+    }
+    for k in 0..count {
+        out[k] = (ds[k / 8].lane(k % 8), rs[k / 8].lane(k % 8))
+    }
+    // Preserve the separate reduction for bands with a single vertex.
+    if silent_d != 0.0 || silent_r != 0.0 {
+        for v in mut out {
+            v.0 += silent_d
+            v.1 += silent_r
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn estimate_one(g: Granule, price: f32) -> (f32, f32) {
+    let sum_d: f32 = 0.0
+    let sum_r: f32 = 0.0
+    for b in 0..g.curves.len() {
+        let c: view Curve = g.curves[b]
+        let d = c.d[STEPS - 1]
+        let r = c.r[STEPS - 1]
+        let i = STEPS - 1
+        while i > c.first {
+            i -= 1
+            if d - c.d[i] > price * (c.r[i] - r) {
+                d = c.d[i]
+                r = c.r[i]
+            }
+        }
+        sum_d += d
+        sum_r += r
+    }
+    (sum_d, sum_r)
+}

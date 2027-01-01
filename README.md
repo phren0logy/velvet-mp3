@@ -1,11 +1,21 @@
-# Velvet MP3
+# Velvet MP3 in Blood
+
+This fork adds a [native Blood 0.0.29 encoder and streaming API](blood/README.md) alongside the Rust encoder at [94bcb2e](https://github.com/marcoarment/velvet-mp3/commit/94bcb2e261e10236eab10860f228e99c382c0f43). That revision predates upstream 0.1.1, which changed the encoder and its output checksums.
+
+The Blood port matched that revision byte for byte in 254 comparisons. Across nine workloads on a shared Linux i7-13700K, the median speedup was **1.53×** by single-thread CPU cycles and **2.17×** by 24-thread elapsed time.
+
+[Build the Blood CLI](blood/README.md#build-and-run) · [Measurements and methodology](benchmarks/bloodshot/README.md) · [Bloodshot animation](benchmarks/bloodshot/velvet-speed.mp4)
+
+![Blood speedup by clip and encoding mode relative to Rust at 94bcb2e](benchmarks/bloodshot/velvet-speed.png)
+
+## Original Velvet MP3 project
 
 A fast, high-quality, public-domain MP3 encoder that outperforms or effectively matches all other known encoders in sound quality, especially at lower bitrates.
 
 - __Try it:__ [Browser encoder](https://marcoarment.github.io/velvet-mp3/encoder/) · [Blind listening test](https://marcoarment.github.io/velvet-mp3-comparisons/)
 - Interactive quality graphs: [CBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) · [VBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music)
 
-Written in Rust for safety, with C and Swift interfaces for easy deployment and integration into any project or platform.
+The installation instructions below cover the upstream Rust encoder, which also supplies the C, Swift and browser builds.
 
 Velvet MP3 was entirely AI-coded, while Marco provided direction, hardware, libraries of music and podcasts for testing and training, listening tests, and ideas, some of which were good (and many that weren't).
 

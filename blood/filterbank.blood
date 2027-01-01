@@ -1,0 +1,561 @@
+namespace velvet
+
+// Polyphase filterbank, MDCT and alias reduction.
+// Portable IEEE-754 path matching src/filterbank.rs bit-for-bit:
+// all multiply-adds stay strictly non-fused (mul then add) and sum order is preserved.
+
+priv const FB_LINES: u64 = 576
+priv const FB_SB: u64 = 32
+priv const FB_SLOTS: u64 = 18
+
+@derive(Copy)
+priv struct FbC4 {
+    r: simd<f32, 4>
+    i: simd<f32, 4>
+}
+
+@inline(always)
+priv fn fb_c4(r: simd<f32, 4>, i: simd<f32, 4>) -> FbC4 {
+    FbC4 { r, i }
+}
+
+@inline(always)
+priv fn fb_cmul4(ar: simd<f32, 4>, ai: simd<f32, 4>, c: f32, s: f32) -> FbC4 {
+    let vc = std.simd.f32x4.splat(c)
+    let vs = std.simd.f32x4.splat(s)
+    let rr = ar * vc + std.simd.f32x4.neg(ai * vs)
+    let ii = ar * vs + ai * vc
+    FbC4 { r: rr, i: ii }
+}
+
+priv struct FbDft3 {
+    y0: FbC4
+    y1: FbC4
+    y2: FbC4
+}
+
+@inline(always)
+priv fn fb_dft3_x4(
+    x0r: simd<f32, 4>,
+    x0i: simd<f32, 4>,
+    x1r: simd<f32, 4>,
+    x1i: simd<f32, 4>,
+    x2r: simd<f32, 4>,
+    x2i: simd<f32, 4>,
+) -> FbDft3 {
+    let s3 = std.simd.f32x4.splat(std.f32.from_bits(0x3f5db3d7)) // sqrt(3) / 2 = 0.8660254
+    let half = std.simd.f32x4.splat(-0.5)
+    let sr = x1r + x2r
+    let si = x1i + x2i
+    let dr = x1r - x2r
+    let di = x1i - x2i
+    let y0r = x0r + sr
+    let y0i = x0i + si
+    let mr = sr * half + x0r
+    let mi = si * half + x0i
+    let sdi = di * s3
+    let sdr = dr * s3
+    let y1r = mr - sdi
+    let y1i = mi + sdr
+    let y2r = mr + sdi
+    let y2i = mi - sdr
+    FbDft3 {
+        y0: fb_c4(y0r, y0i),
+        y1: fb_c4(y1r, y1i),
+        y2: fb_c4(y2r, y2i),
+    }
+}
+
+pub struct Filterbank {
+    /// Prototype window split into 8 blocks of 64, pre-signed and reversed so `part[i]` multiplies `window[j][i]`.
+    window: [[f32; 64]; 8]
+    /// Lee DCT-III inverse-2-cosine tables for sizes 4, 8, 16, 32.
+    c4: [f32; 2]
+    c8: [f32; 4]
+    c16: [f32; 8]
+    c32: [f32; 16]
+    /// Windows of the block types indexed by Block (Long=0, Start=1, Short=2, Stop=3). Short is unused.
+    shape: [[f32; 36]; 4]
+    /// Pre- and post-twiddles for fast 18-point DCT-IV via 9-point radix-3 complex DFT.
+    pre18_c: [f32; 9]
+    pre18_s: [f32; 9]
+    post18_c: [f32; 9]
+    post18_s: [f32; 9]
+    w9_c: [f32; 4] // W9^1, W9^2, W9^2, W9^4
+    w9_s: [f32; 4]
+    short_tbl: [[f32; 12]; 6]
+    alias_cs: [f32; 8]
+    alias_ca: [f32; 8]
+}
+
+priv fn fb_inv2cos(n: u64, k: u64) -> f32 {
+    (1.0 / (2.0 * cos(std.f64.PI * (2 * k + 1).to_f64() / (2 * n).to_f64()))).to_f32()
+}
+
+priv fn fb_shape(t: Block, i: u64) -> f64 {
+    match t {
+        .Start => if i >= 18 && i <= 23 {
+            1.0
+        } else if i >= 24 && i <= 29 {
+            sin(std.f64.PI / 12.0 * ((i - 18).to_f64() + 0.5))
+        } else if i >= 30 {
+            0.0
+        } else {
+            sin(std.f64.PI / 36.0 * (i.to_f64() + 0.5))
+        },
+        .Stop => if i <= 5 {
+            0.0
+        } else if i >= 6 && i <= 11 {
+            sin(std.f64.PI / 12.0 * ((i - 6).to_f64() + 0.5))
+        } else if i >= 12 && i <= 17 {
+            1.0
+        } else {
+            sin(std.f64.PI / 36.0 * (i.to_f64() + 0.5))
+        },
+        _ => sin(std.f64.PI / 36.0 * (i.to_f64() + 0.5)),
+    }
+}
+
+priv fn fb_block_index(block: Block) -> u64 {
+    match block {
+        .Long => 0,
+        .Start => 1,
+        .Short => 2,
+        .Stop => 3,
+    }
+}
+
+priv fn fb_div_ceil18(n: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        (n - 1) / 18 + 1
+    }
+}
+
+priv const FILTERBANK_TABLE: Filterbank = Filterbank.build()
+
+@inline(always)
+pub fn Filterbank.new() -> Filterbank { FILTERBANK_TABLE }
+
+priv fn Filterbank.build() -> Filterbank {
+    let window = [[0.0f32; 64]; 8]
+    for j in 0..8 {
+        let sign: f32 = if j % 2 == 0 { 1.0 } else { -1.0 }
+        for i in 0..64 {
+            window[j][63 - i] = sign * (PROTOTYPE[j * 64 + i].to_f32() / 65536.0 / 32.0)
+        }
+    }
+    let c4 = [0.0f32; 2]
+    for k in 0..2 { c4[k] = fb_inv2cos(4, k) }
+    let c8 = [0.0f32; 4]
+    for k in 0..4 { c8[k] = fb_inv2cos(8, k) }
+    let c16 = [0.0f32; 8]
+    for k in 0..8 { c16[k] = fb_inv2cos(16, k) }
+    let c32 = [0.0f32; 16]
+    for k in 0..16 { c32[k] = fb_inv2cos(32, k) }
+
+    let blocks: [Block; 4] = [.Long, .Start, .Short, .Stop]
+    let shape = [[0.0f32; 36]; 4]
+    for b in 0..4 {
+        let t = blocks[b]
+        for i in 0..36 {
+            shape[b][i] = (fb_shape(t, i) / 9.0).to_f32()
+        }
+    }
+
+    let pre18_c = [0.0f32; 9]
+    let pre18_s = [0.0f32; 9]
+    for m in 0..9 {
+        let a = std.f64.PI * (4 * m + 1).to_f64() / 72.0
+        pre18_c[m] = cos(a).to_f32()
+        pre18_s[m] = sin(a).to_f32()
+    }
+
+    let post18_c = [0.0f32; 9]
+    let post18_s = [0.0f32; 9]
+    for r in 0..9 {
+        let a = std.f64.PI * r.to_f64() / 18.0
+        post18_c[r] = cos(a).to_f32()
+        post18_s[r] = sin(a).to_f32()
+    }
+
+    let w9_exp: [u64; 4] = [1, 2, 2, 4]
+    let w9_c = [0.0f32; 4]
+    let w9_s = [0.0f32; 4]
+    for idx in 0..4 {
+        let a = 2.0 * std.f64.PI * w9_exp[idx].to_f64() / 9.0
+        w9_c[idx] = cos(a).to_f32()
+        w9_s[idx] = sin(a).to_f32()
+    }
+
+    let short_tbl = [[0.0f32; 12]; 6]
+    for k in 0..6 {
+        for i in 0..12 {
+            let c = cos(std.f64.PI / 24.0 * (2 * i + 1 + 6).to_f64() * (2 * k + 1).to_f64())
+            short_tbl[k][i] = (c * sin(std.f64.PI / 12.0 * (i.to_f64() + 0.5)) / 3.0).to_f32()
+        }
+    }
+
+    let alias_vals: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+    let alias_cs = [0.0f32; 8]
+    let alias_ca = [0.0f32; 8]
+    for i in 0..8 {
+        let c = alias_vals[i]
+        let n = std.f64.sqrt(1.0 + c * c)
+        alias_cs[i] = (1.0 / n).to_f32()
+        alias_ca[i] = (-c / n).to_f32()
+    }
+
+    Filterbank {
+        window,
+        c4,
+        c8,
+        c16,
+        c32,
+        shape,
+        pre18_c,
+        pre18_s,
+        post18_c,
+        post18_s,
+        w9_c,
+        w9_s,
+        short_tbl,
+        alias_cs,
+        alias_ca,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fb_dct3_4_x4(bank: Filterbank, x: [simd<f32, 4>; 4]) -> [simd<f32, 4>; 4] {
+    let c2 = std.simd.f32x4.splat(std.f32.from_bits(0x3f3504f3)) // FRAC_1_SQRT_2
+    let e1 = x[2] * c2
+    let a0 = x[0] + e1
+    let a1 = x[0] - e1
+    let d0 = x[1]
+    let d1 = x[3] + x[1]
+    let o1 = d1 * c2
+    let b0 = (d0 + o1) * std.simd.f32x4.splat(bank.c4[0])
+    let b1 = (d0 - o1) * std.simd.f32x4.splat(bank.c4[1])
+    [a0 + b0, a1 + b1, a1 - b1, a0 - b0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn fb_dct3_8_x4(bank: Filterbank, x: [simd<f32, 4>; 8]) -> [simd<f32, 4>; 8] {
+    let e = [x[0], x[2], x[4], x[6]]
+    let d = [x[1], x[3] + x[1], x[5] + x[3], x[7] + x[5]]
+    let a = fb_dct3_4_x4(bank, e)
+    let b = fb_dct3_4_x4(bank, d)
+    let z = std.simd.f32x4.splat(0.0)
+    let y = [z; 8]
+    for k in 0..4 {
+        let bk = b[k] * std.simd.f32x4.splat(bank.c8[k])
+        y[k] = a[k] + bk
+        y[7 - k] = a[k] - bk
+    }
+    y
+}
+
+@inline(always) @overflow(wrap)
+priv fn fb_dct3_16_x4(bank: Filterbank, x: [simd<f32, 4>; 16]) -> [simd<f32, 4>; 16] {
+    let e = [x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]]
+    let d = [
+        x[1],
+        x[3] + x[1],
+        x[5] + x[3],
+        x[7] + x[5],
+        x[9] + x[7],
+        x[11] + x[9],
+        x[13] + x[11],
+        x[15] + x[13],
+    ]
+    let a = fb_dct3_8_x4(bank, e)
+    let b = fb_dct3_8_x4(bank, d)
+    let z = std.simd.f32x4.splat(0.0)
+    let y = [z; 16]
+    for k in 0..8 {
+        let bk = b[k] * std.simd.f32x4.splat(bank.c16[k])
+        y[k] = a[k] + bk
+        y[15 - k] = a[k] - bk
+    }
+    y
+}
+
+@inline(always) @overflow(wrap)
+priv fn fb_dct3_32_x4(bank: Filterbank, x: [simd<f32, 4>; 32]) -> [simd<f32, 4>; 32] {
+    let z = std.simd.f32x4.splat(0.0)
+    let e = [z; 16]
+    let d = [z; 16]
+    e[0] = x[0]
+    d[0] = x[1]
+    for i in 1..16 {
+        e[i] = x[2 * i]
+        d[i] = x[2 * i + 1] + x[2 * i - 1]
+    }
+    let a = fb_dct3_16_x4(bank, e)
+    let b = fb_dct3_16_x4(bank, d)
+    let y = [z; 32]
+    for k in 0..16 {
+        let bk = b[k] * std.simd.f32x4.splat(bank.c32[k])
+        y[k] = a[k] + bk
+        y[31 - k] = a[k] - bk
+    }
+    y
+}
+
+@inline(always) @overflow(wrap)
+priv fn fb_window_slot(w: [[f32; 64]; 8], x: [f32], base: u64, mut z: [f32; 64]) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < 64 {
+        let v = std.simd.f32x8.load_slice(w[0], i) * std.simd.f32x8.load_slice(x, base + 448 + i) + zero
+        v = std.simd.f32x8.load_slice(w[1], i) * std.simd.f32x8.load_slice(x, base + 384 + i) + v
+        v = std.simd.f32x8.load_slice(w[2], i) * std.simd.f32x8.load_slice(x, base + 320 + i) + v
+        v = std.simd.f32x8.load_slice(w[3], i) * std.simd.f32x8.load_slice(x, base + 256 + i) + v
+        v = std.simd.f32x8.load_slice(w[4], i) * std.simd.f32x8.load_slice(x, base + 192 + i) + v
+        v = std.simd.f32x8.load_slice(w[5], i) * std.simd.f32x8.load_slice(x, base + 128 + i) + v
+        v = std.simd.f32x8.load_slice(w[6], i) * std.simd.f32x8.load_slice(x, base + 64 + i) + v
+        v = std.simd.f32x8.load_slice(w[7], i) * std.simd.f32x8.load_slice(x, base + i) + v
+        std.simd.f32x8.store_slice(v, mut z, i)
+        i += 8
+    }
+}
+
+/// Subband samples of the 576 input samples that end `x`, which starts 480 samples earlier.
+@overflow(wrap)
+pub fn Filterbank.subbands(bank: Filterbank, x: [f32], mut out: [[f32; 18]; 32]) {
+    assert x.len() == FB_LINES + 480
+    let z0 = [0.0f32; 64]
+    let z1 = [0.0f32; 64]
+    let z2 = [0.0f32; 64]
+    let z3 = [0.0f32; 64]
+    let z4 = std.simd.f32x4.splat(0.0)
+    let u = [z4; 32]
+    let odd_flip = std.simd.f32x4.from_array([1.0, -1.0, 1.0, -1.0])
+
+    // 4 full 4-slot groups (slots 0..16).
+    let group: u64 = 0
+    while group < 16 {
+        fb_window_slot(bank.window, x, group * 32, mut z0)
+        fb_window_slot(bank.window, x, (group + 1) * 32, mut z1)
+        fb_window_slot(bank.window, x, (group + 2) * 32, mut z2)
+        fb_window_slot(bank.window, x, (group + 3) * 32, mut z3)
+
+        u[0] = std.simd.f32x4.from_array([z0[47], z1[47], z2[47], z3[47]])
+        for j in 1..=16 {
+            let a = std.simd.f32x4.from_array([z0[47 - j], z1[47 - j], z2[47 - j], z3[47 - j]])
+            let b = std.simd.f32x4.from_array([z0[47 + j], z1[47 + j], z2[47 + j], z3[47 + j]])
+            u[j] = a + b
+        }
+        for j in 17..32 {
+            let a = std.simd.f32x4.from_array([z0[47 - j], z1[47 - j], z2[47 - j], z3[47 - j]])
+            let b = std.simd.f32x4.from_array([z0[j - 17], z1[j - 17], z2[j - 17], z3[j - 17]])
+            u[j] = a - b
+        }
+        let y = fb_dct3_32_x4(bank, u)
+        for k in 0..FB_SB {
+            let yk = if (k & 1) == 1 { y[k] * odd_flip } else { y[k] }
+            std.simd.f32x4.store_slice(yk, mut out[k], group)
+        }
+        group += 4
+    }
+
+    // Final 2 slots (16, 17).
+    fb_window_slot(bank.window, x, 16 * 32, mut z0)
+    fb_window_slot(bank.window, x, 17 * 32, mut z1)
+    u[0] = std.simd.f32x4.from_array([z0[47], z1[47], 0.0, 0.0])
+    for j in 1..=16 {
+        let a = std.simd.f32x4.from_array([z0[47 - j], z1[47 - j], 0.0, 0.0])
+        let b = std.simd.f32x4.from_array([z0[47 + j], z1[47 + j], 0.0, 0.0])
+        u[j] = a + b
+    }
+    for j in 17..32 {
+        let a = std.simd.f32x4.from_array([z0[47 - j], z1[47 - j], 0.0, 0.0])
+        let b = std.simd.f32x4.from_array([z0[j - 17], z1[j - 17], 0.0, 0.0])
+        u[j] = a - b
+    }
+    let y = fb_dct3_32_x4(bank, u)
+    for k in 0..FB_SB {
+        let yk = y[k]
+        out[k][16] = yk.lane(0)
+        out[k][17] = if (k & 1) == 1 { -yk.lane(1) } else { yk.lane(1) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fb_dct4_18_x4(bank: Filterbank, t: [simd<f32, 4>; 18]) -> [simd<f32, 4>; 18] {
+    let z = std.simd.f32x4.splat(0.0)
+    let zr = [z; 9]
+    let zi = [z; 9]
+    for m in 0..9 {
+        let u = t[2 * m]
+        let v = t[17 - 2 * m]
+        let vc = std.simd.f32x4.splat(bank.pre18_c[m])
+        let vs = std.simd.f32x4.splat(bank.pre18_s[m])
+        let vnc = std.simd.f32x4.splat(-bank.pre18_c[m])
+        zr[m] = v * vs + u * vc
+        zi[m] = u * vs + v * vnc
+    }
+    // 9-point complex DFT via 3x3 radix-3.
+    let s1_a = fb_dft3_x4(zr[0], zi[0], zr[3], zi[3], zr[6], zi[6])
+    let s1_b = fb_dft3_x4(zr[1], zi[1], zr[4], zi[4], zr[7], zi[7])
+    let s1_c = fb_dft3_x4(zr[2], zi[2], zr[5], zi[5], zr[8], zi[8])
+
+    let b1 = fb_cmul4(s1_b.y1.r, s1_b.y1.i, bank.w9_c[0], bank.w9_s[0])
+    let b2 = fb_cmul4(s1_b.y2.r, s1_b.y2.i, bank.w9_c[1], bank.w9_s[1])
+    let c1 = fb_cmul4(s1_c.y1.r, s1_c.y1.i, bank.w9_c[2], bank.w9_s[2])
+    let c2 = fb_cmul4(s1_c.y2.r, s1_c.y2.i, bank.w9_c[3], bank.w9_s[3])
+
+    let s3_0 = fb_dft3_x4(s1_a.y0.r, s1_a.y0.i, s1_b.y0.r, s1_b.y0.i, s1_c.y0.r, s1_c.y0.i)
+    let s3_1 = fb_dft3_x4(s1_a.y1.r, s1_a.y1.i, b1.r, b1.i, c1.r, c1.i)
+    let s3_2 = fb_dft3_x4(s1_a.y2.r, s1_a.y2.i, b2.r, b2.i, c2.r, c2.i)
+
+    let w: [FbC4; 9] = [s3_0.y0, s3_1.y0, s3_2.y0, s3_0.y1, s3_1.y1, s3_2.y1, s3_0.y2, s3_1.y2, s3_2.y2]
+    let y = [z; 18]
+    y[0] = w[0].r
+    y[17] = w[0].i
+    for r in 1..9 {
+        let p = fb_cmul4(w[r].r, w[r].i, bank.post18_c[r], bank.post18_s[r])
+        y[2 * r] = p.r
+        y[17 - 2 * r] = p.i
+    }
+    y
+}
+
+@inline(always) @overflow(wrap)
+priv fn fb_dot12(a: [f32; 12], b: [f32], b_off: u64) -> f32 {
+    let s = std.simd.f32x4.load_slice(a, 0) * std.simd.f32x4.load_slice(b, b_off)
+    s = s + std.simd.f32x4.load_slice(a, 4) * std.simd.f32x4.load_slice(b, b_off + 4)
+    s = s + std.simd.f32x4.load_slice(a, 8) * std.simd.f32x4.load_slice(b, b_off + 8)
+    // Preserve exact left-fold order matching Rust's `s.iter().sum::<f32>() + tail`.
+    (((0.0 + s.lane(0)) + s.lane(1)) + s.lane(2)) + s.lane(3)
+}
+
+/// The 576 lines of a granule from its subband samples and those of the granule before,
+/// skipping subbands strictly above `max_lines`.
+/// Short blocks come out as `[subband][line * 3 + window]`; see `reorder`.
+@overflow(wrap)
+pub fn Filterbank.mdct_cut(
+    bank: Filterbank,
+    before: [[f32; 18]; 32],
+    now: [[f32; 18]; 32],
+    block: Block,
+    max_lines: u64,
+    mut out: [f32; 576],
+) {
+    if block == .Short {
+        std.slice.fill(mut out, 0.0)
+        let max_sb = std.num.min(fb_div_ceil18(max_lines), FB_SB)
+        let z = [0.0f32; 36]
+        for sb in 0..max_sb {
+            for i in 0..18 {
+                z[i] = before[sb][i]
+                z[18 + i] = now[sb][i]
+            }
+            let base = sb * 18
+            for w in 0..3 {
+                let z_off = 6 + 6 * w
+                for k in 0..6 {
+                    out[base + k * 3 + w] = fb_dot12(bank.short_tbl[k], z, z_off)
+                }
+            }
+        }
+        return
+    }
+
+    let active_sb = std.num.min(fb_div_ceil18(max_lines) + 1, FB_SB)
+    let w = bank.shape[fb_block_index(block)]
+    let zero4 = std.simd.f32x4.splat(0.0)
+    let t = [zero4; 18]
+    let sb: u64 = 0
+    while sb + 4 <= active_sb {
+        let a0 = before[sb]
+        let a1 = before[sb + 1]
+        let a2 = before[sb + 2]
+        let a3 = before[sb + 3]
+        let b0 = now[sb]
+        let b1 = now[sb + 1]
+        let b2 = now[sb + 2]
+        let b3 = now[sb + 3]
+        for i in 0..9 {
+            let wn = std.simd.f32x4.splat(-w[27 + i])
+            let wp = std.simd.f32x4.splat(w[26 - i])
+            let bv0 = std.simd.f32x4.from_array([b0[9 + i], b1[9 + i], b2[9 + i], b3[9 + i]])
+            let bv1 = std.simd.f32x4.from_array([b0[8 - i], b1[8 - i], b2[8 - i], b3[8 - i]])
+            t[i] = wn * bv0 - wp * bv1
+
+            let wa = std.simd.f32x4.splat(w[i])
+            let wb = std.simd.f32x4.splat(w[17 - i])
+            let av0 = std.simd.f32x4.from_array([a0[i], a1[i], a2[i], a3[i]])
+            let av1 = std.simd.f32x4.from_array([a0[17 - i], a1[17 - i], a2[17 - i], a3[17 - i]])
+            t[9 + i] = wa * av0 - wb * av1
+        }
+        let y = fb_dct4_18_x4(bank, t)
+        let base0 = sb * 18
+        let base1 = (sb + 1) * 18
+        let base2 = (sb + 2) * 18
+        let base3 = (sb + 3) * 18
+        for k in 0..18 {
+            let yk = y[k]
+            out[base0 + k] = yk.lane(0)
+            out[base1 + k] = yk.lane(1)
+            out[base2 + k] = yk.lane(2)
+            out[base3 + k] = yk.lane(3)
+        }
+        sb += 4
+    }
+    if sb < active_sb {
+        let count = active_sb - sb
+        let ta = [[0.0f32; 4]; 18]
+        for lane in 0..count {
+            let a = before[sb + lane]
+            let b = now[sb + lane]
+            for i in 0..9 {
+                ta[i][lane] = (-w[27 + i]) * b[9 + i] - w[26 - i] * b[8 - i]
+                ta[9 + i][lane] = w[i] * a[i] - w[17 - i] * a[17 - i]
+            }
+        }
+        for i in 0..18 {
+            t[i] = std.simd.f32x4.from_array(ta[i])
+        }
+        let y = fb_dct4_18_x4(bank, t)
+        for lane in 0..count {
+            let base = (sb + lane) * 18
+            for k in 0..18 {
+                out[base + k] = y[k].lane(lane)
+            }
+        }
+    }
+    if active_sb < FB_SB {
+        std.slice.fill(mut out[active_sb * 18..FB_LINES], 0.0)
+    }
+    for sb_idx in 1..active_sb {
+        let mid = 18 * sb_idx
+        for i in 0..8 {
+            let cs = bank.alias_cs[i]
+            let ca = bank.alias_ca[i]
+            let d = out[mid - 1 - i]
+            let u = out[mid + i]
+            out[mid + i] = u * cs + d * ca
+            out[mid - 1 - i] = d * cs - u * ca
+        }
+    }
+}
+
+/// Lines of a short granule in bitstream order: by band, then window, then frequency.
+@overflow(wrap)
+pub fn reorder(x: [f32; 576], edges: [u64; 14]) -> [f32; 576] {
+    let out = [0.0f32; 576]
+    let i: u64 = 0
+    for e in 0..13 {
+        let lo = edges[e]
+        let hi = edges[e + 1]
+        for w in 0..3 {
+            for f in lo..hi {
+                out[i] = x[f * 3 + w]
+                i += 1
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,275 @@
+namespace velvet
+
+// Tests for Blood port of src/filterbank.rs.
+// All hashes are FNV-1a 64-bit over exact IEEE-754 u32 bit patterns produced by the Rust implementation.
+
+@overflow(wrap)
+priv fn fbt_next_u32(seed: u32) -> u32 {
+    seed * 1664525 + 1013904223
+}
+
+priv fn fbt_u32_to_sample(seed: u32) -> f32 {
+    (seed >> 16).to_f32() / 32768.0 - 1.0
+}
+
+@overflow(wrap)
+priv fn fbt_fnv_step(h: u64, x: f32) -> u64 {
+    (h ^ x.to_bits().to_u64()) * 0x100000001b3
+}
+
+priv fn fbt_hash_f32(xs: [f32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..xs.len() {
+        h = fbt_fnv_step(h, xs[i])
+    }
+    h
+}
+
+priv fn fbt_hash_sb(sb: [[f32; 18]; 32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for k in 0..32 {
+        for s in 0..18 {
+            h = fbt_fnv_step(h, sb[k][s])
+        }
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fbt_run_no_alloc(x: [f32], mut sb: [[f32; 18]; 32], mut out: [f32; 576]) -> [f32; 576] {
+    let fb = Filterbank.new()
+    fb.subbands(x, mut sb)
+    fb.mdct_cut(sb, sb, .Long, 576, mut out)
+    fb.mdct_cut(sb, sb, .Short, 576, mut out)
+    let edges: [u64; 14] = [0, 4, 8, 12, 16, 22, 30, 40, 52, 66, 84, 106, 134, 192]
+    reorder(out, edges)
+}
+
+test "filterbank subbands bit-exact vs rust" {
+    let fb = Filterbank.new()
+    let seed: u32 = 42
+    let x1 = [0.0f32; 1056]
+    let x2 = [0.0f32; 1056]
+    for i in 0..1056 {
+        seed = fbt_next_u32(seed)
+        x1[i] = fbt_u32_to_sample(seed)
+    }
+    for i in 0..1056 {
+        seed = fbt_next_u32(seed)
+        x2[i] = fbt_u32_to_sample(seed)
+    }
+
+    let sb1 = [[0.0f32; 18]; 32]
+    let sb2 = [[0.0f32; 18]; 32]
+    Filterbank.subbands(fb, x1, mut sb1)
+    fb.subbands(x2, mut sb2)
+
+    assert fbt_hash_sb(sb1) == 0xe824c62f5df18e21
+    assert fbt_hash_sb(sb2) == 0x7d423fe48f6972f1
+
+    assert sb1[0][0].to_bits() == 0x3e1d079d
+    assert sb1[0][17].to_bits() == 0xbdf16592
+    assert sb1[1][1].to_bits() == 0x3d769154
+    assert sb1[1][16].to_bits() == 0x3cfee7f0
+    assert sb1[1][17].to_bits() == 0xbd2292d2
+    assert sb1[15][13].to_bits() == 0xbcfe2f3a
+    assert sb1[31][0].to_bits() == 0x3ae6f480
+    assert sb1[31][15].to_bits() == 0x3e596bd8
+    assert sb1[31][16].to_bits() == 0x3e09abff
+    assert sb1[31][17].to_bits() == 0xbe180c27
+
+    // All zeros and all negative zeros produce identical +0.0 output.
+    let xz = [0.0f32; 1056]
+    let xnz = [-0.0f32; 1056]
+    let sbz = [[0.0f32; 18]; 32]
+    let sbnz = [[0.0f32; 18]; 32]
+    fb.subbands(xz, mut sbz)
+    fb.subbands(xnz, mut sbnz)
+    assert fbt_hash_sb(sbz) == 0x3446124561083025
+    assert fbt_hash_sb(sbnz) == 0x3446124561083025
+
+    // Impulse input.
+    let ximp = [0.0f32; 1056]
+    ximp[0] = 1.0
+    ximp[511] = -0.5
+    ximp[1055] = 0.75
+    let sbimp = [[0.0f32; 18]; 32]
+    fb.subbands(ximp, mut sbimp)
+    assert fbt_hash_sb(sbimp) == 0xd1e1a600d5e5a2f5
+}
+
+test "filterbank mdct_cut all blocks and cuts bit-exact vs rust" {
+    let fb = Filterbank.new()
+    let seed: u32 = 42
+    let x1 = [0.0f32; 1056]
+    let x2 = [0.0f32; 1056]
+    for i in 0..1056 {
+        seed = fbt_next_u32(seed)
+        x1[i] = fbt_u32_to_sample(seed)
+    }
+    for i in 0..1056 {
+        seed = fbt_next_u32(seed)
+        x2[i] = fbt_u32_to_sample(seed)
+    }
+    let sb1 = [[0.0f32; 18]; 32]
+    let sb2 = [[0.0f32; 18]; 32]
+    fb.subbands(x1, mut sb1)
+    fb.subbands(x2, mut sb2)
+
+    let cuts: [u64; 14] = [0, 1, 17, 18, 19, 36, 72, 100, 480, 500, 557, 558, 559, 576]
+    let long_exp: [u64; 14] = [
+        0xb84e2999770b2493, 0xf1ac4baf2b8ca047, 0xf1ac4baf2b8ca047, 0xf1ac4baf2b8ca047,
+        0xcdabb966db3fe08c, 0xcdabb966db3fe08c, 0x5f7966fcfcb5b460, 0x647d85d639978c1c,
+        0x4f5e525c990ccf1e, 0x54da26db483025b2, 0x151a4ddae1fb56c2, 0x151a4ddae1fb56c2,
+        0x151a4ddae1fb56c2, 0x151a4ddae1fb56c2,
+    ]
+    let start_exp: [u64; 14] = [
+        0xa6a8fd17c186c801, 0x161e0aeae9f2f260, 0x161e0aeae9f2f260, 0x161e0aeae9f2f260,
+        0x6aa72c7e66ba3ce7, 0x6aa72c7e66ba3ce7, 0x3b338ae56e503eee, 0x7ba345efe9d3be5a,
+        0x24b3ee86184370a9, 0x65eed67dc4f491f6, 0xdf5cb5836f407379, 0xdf5cb5836f407379,
+        0xdf5cb5836f407379, 0xdf5cb5836f407379,
+    ]
+    let short_exp: [u64; 14] = [
+        0xb9d0059d61083025, 0x0b00435b20107970, 0x0b00435b20107970, 0x0b00435b20107970,
+        0x4bfdf990008f1edf, 0x4bfdf990008f1edf, 0xaeb9d79d346f46d3, 0xb01fe9bc91563fb8,
+        0x90741c4a86e2af19, 0x52e20ab6c2cd706c, 0x76ce771b61ae6142, 0x76ce771b61ae6142,
+        0xe9d001a862208f7d, 0xe9d001a862208f7d,
+    ]
+    let stop_exp: [u64; 14] = [
+        0x5cbfb64208d63a2e, 0xeae7ccde035b19d4, 0xeae7ccde035b19d4, 0xeae7ccde035b19d4,
+        0xde40e3e9c7d10d05, 0xde40e3e9c7d10d05, 0x92cbfb46f08e772c, 0x5320602dc1d5a70d,
+        0x0431feb5221339ec, 0x0ca8e36574491852, 0xa8ba27455d082318, 0xa8ba27455d082318,
+        0xa8ba27455d082318, 0xa8ba27455d082318,
+    ]
+
+    let sentinel = std.f32.from_bits(0x7f800001)
+    let out = [sentinel; 576]
+    for i in 0..14 {
+        let ml = cuts[i]
+        std.slice.fill(mut out, sentinel)
+        fb.mdct_cut(sb1, sb2, .Long, ml, mut out)
+        assert fbt_hash_f32(out) == long_exp[i]
+
+        std.slice.fill(mut out, sentinel)
+        fb.mdct_cut(sb1, sb2, .Start, ml, mut out)
+        assert fbt_hash_f32(out) == start_exp[i]
+
+        std.slice.fill(mut out, sentinel)
+        fb.mdct_cut(sb1, sb2, .Short, ml, mut out)
+        assert fbt_hash_f32(out) == short_exp[i]
+
+        std.slice.fill(mut out, sentinel)
+        fb.mdct_cut(sb1, sb2, .Stop, ml, mut out)
+        assert fbt_hash_f32(out) == stop_exp[i]
+    }
+}
+
+test "filterbank reorder fma sensitivity and multi-granule chain bit-exact vs rust" {
+    let fb = Filterbank.new()
+    let seed: u32 = 42
+    let x1 = [0.0f32; 1056]
+    let x2 = [0.0f32; 1056]
+    for i in 0..1056 {
+        seed = fbt_next_u32(seed)
+        x1[i] = fbt_u32_to_sample(seed)
+    }
+    for i in 0..1056 {
+        seed = fbt_next_u32(seed)
+        x2[i] = fbt_u32_to_sample(seed)
+    }
+    let sb1 = [[0.0f32; 18]; 32]
+    let sb2 = [[0.0f32; 18]; 32]
+    fb.subbands(x1, mut sb1)
+    fb.subbands(x2, mut sb2)
+
+    let short_out = [0.0f32; 576]
+    fb.mdct_cut(sb1, sb2, .Short, 576, mut short_out)
+    let edges: [u64; 14] = [0, 4, 8, 12, 16, 22, 30, 40, 52, 66, 84, 106, 134, 192]
+    let re = reorder(short_out, edges)
+    assert fbt_hash_f32(re) == 0x07975cb28f479d21
+
+    let r_in = [0.0f32; 576]
+    for i in 0..576 {
+        r_in[i] = i.to_f32() * 0.25 - 50.0
+    }
+    let re2 = reorder(r_in, edges)
+    assert fbt_hash_f32(re2) == 0x8488beaedd173025
+
+    // Non-fused mul+add sensitivity check.
+    let a = std.f32.from_bits(0x3f800001).black_box()
+    let b = std.f32.from_bits(0x3f7ffffe).black_box()
+    let xfma = [a; 1056]
+    for i in 0..528 {
+        xfma[i * 2] = b
+    }
+    let sbfma = [[0.0f32; 18]; 32]
+    fb.subbands(xfma, mut sbfma)
+    assert fbt_hash_sb(sbfma) == 0x2f7300567f0b0a93
+
+    let mfma = [0.0f32; 576]
+    fb.mdct_cut(sbfma, sb1, .Long, 576, mut mfma)
+    assert fbt_hash_f32(mfma) == 0x0899a3229f83a3f3
+    fb.mdct_cut(sbfma, sb1, .Short, 576, mut mfma)
+    assert fbt_hash_f32(mfma) == 0xf89ef449836a0cbb
+
+    // 10-granule chain cycling all 4 blocks.
+    let prev = [[0.0f32; 18]; 32]
+    let cur = [[0.0f32; 18]; 32]
+    let blks: [Block; 4] = [.Long, .Start, .Short, .Stop]
+    let chain_h: u64 = 0xcbf29ce484222325
+    let xg = [0.0f32; 1056]
+    let gout = [0.0f32; 576]
+    for g in 0..10 {
+        for i in 0..1056 {
+            seed = fbt_next_u32(seed)
+            xg[i] = fbt_u32_to_sample(seed)
+        }
+        fb.subbands(xg, mut cur)
+        fb.mdct_cut(prev, cur, blks[g % 4], 450 + g * 12, mut gout)
+        for i in 0..576 {
+            chain_h = fbt_fnv_step(chain_h, gout[i])
+        }
+        prev = cur
+    }
+    assert chain_h == 0xfb109ba6ccffba2b
+}
+
+test "filterbank matches direct reference and allocates zero heap" {
+    let fb = Filterbank.new()
+    let seed: u32 = 42
+    let x = [0.0f32; 1056]
+    for i in 0..1056 {
+        seed = fbt_next_u32(seed)
+        x[i] = fbt_u32_to_sample(seed)
+    }
+    let fast_sb = [[0.0f32; 18]; 32]
+    fb.subbands(x, mut fast_sb)
+
+    // Direct reference for subbands.
+    for slot in 0..18 {
+        let base = slot * 32
+        let z = [0.0f64; 64]
+        for j in 0..8 {
+            let sign: f64 = if j % 2 == 0 { 1.0 } else { -1.0 }
+            for i in 0..64 {
+                z[i] = z[i] + sign * (PROTOTYPE[j * 64 + i].to_f64() / 65536.0 / 32.0) * x[base + 511 - (j * 64 + i)].to_f64()
+            }
+        }
+        for k in 0..32 {
+            let sum: f64 = 0.0
+            for i in 0..64 {
+                sum = sum + z[i] * cos(((2 * k + 1).to_f64() * (i.to_f64() - 16.0)) * std.f64.PI / 64.0)
+            }
+            if slot % 2 == 1 && k % 2 == 1 {
+                sum = -sum
+            }
+            assert (fast_sb[k][slot].to_f64() - sum).abs() < 0.00002
+        }
+    }
+
+    // Zero heap allocation check.
+    let sb_na = [[0.0f32; 18]; 32]
+    let out_na = [0.0f32; 576]
+    let res = fbt_run_no_alloc(x, mut sb_na, mut out_na)
+    assert res.len() == 576
+}

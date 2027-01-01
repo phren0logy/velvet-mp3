@@ -1,0 +1,276 @@
+namespace velvet
+
+// Frames over which an average bitrate debt is repaid, and total frames kept
+// at full weight before older observations begin to fade.
+priv const AVERAGE_SPAN: f32 = 1500.0
+priv const AVERAGE_MEMORY: f32 = 65536.0
+priv const AVERAGE_CREDIT: f32 = 0.1
+priv const AVERAGE_FLOOR: f32 = 0.3
+priv const ROUNDS_ABR: u64 = 6
+
+// Track estimated main-data bits by price, and the debt in whole-frame bits.
+priv struct Average {
+    target: f32
+    head: f32
+    least: f32
+    need: [f32; 42]
+    frames: f32 = 0.0
+    seen: f32 = 0.0
+    debt: f32 = 0.0
+    ratio: f32 = 1.0
+}
+
+pub fn Average.new(kbps: u32, sample_rate: u32, channels: u64) -> Average {
+    let head = (if channels == 2 { 36.0f32 } else { 21.0f32 }) * 8.0
+    let target = kbps.to_f32() * 1152000.0 / sample_rate.to_f32() - head
+    let least = (144000 * KBPS[0] / sample_rate).to_f32() * 8.0 - head
+    Average { target: target, head: head, least: least, need: [0.0; 42] }
+}
+
+// Frames that already fit into the smallest frame at every price cannot
+// contribute savings. Give a full weight once the difference reaches twice
+// the capacity of that frame.
+priv fn Average.weight(a: Average, f: Analysis) -> f32 {
+    let bits = f.guess[f.lowest].bits - f.guess[LEVELS - 1].bits
+    (bits / a.least - 1.0).clamp(0.0, 1.0)
+}
+
+priv fn Average.add(a: Average, f: Analysis, mut need: [f32; 42], mut count: f32) {
+    let lo_bits = f.guess[f.lowest].bits
+    let w = a.weight(f)
+    for l in 0..LEVELS {
+        need[l] += w * (if l < f.lowest { lo_bits } else { f.guess[l].bits })
+    }
+    count += w
+}
+
+priv fn Average.fit(mut a: Average, bits: f32, expected: f32) {
+    if expected >= 1.0 {
+        a.ratio = (bits / expected).clamp(0.2, 2.0)
+    }
+}
+
+pub fn Average.book(mut a: Average, bits: f32, frames: u64) {
+    let debt = a.debt + bits - (a.target + a.head) * frames.to_f32()
+    let most = (1.0 - AVERAGE_FLOOR) * AVERAGE_SPAN * a.target
+    a.debt = debt.clamp(-AVERAGE_CREDIT * a.seen * a.target, most)
+}
+
+priv fn Average.learn(mut a: Average, frames: [Analysis]) {
+    let need = a.need
+    let count = a.frames
+    for i in 0..frames.len() {
+        a.add(frames[i], mut need, mut count)
+    }
+    a.need = need
+    a.frames = count
+    a.seen = (a.seen + frames.len().to_f32()).min(AVERAGE_SPAN)
+    if a.frames > AVERAGE_MEMORY {
+        let keep = AVERAGE_MEMORY / a.frames
+        for l in 0..LEVELS { a.need[l] *= keep }
+        a.frames = AVERAGE_MEMORY
+    }
+}
+
+// Follow Rust's partition_point probe order even when consecutive estimates
+// from different stereo modes are locally out of order.
+priv fn average_need_partition(need: [f32], want: f32) -> u64 {
+    let size = need.len()
+    let base = 0u64
+    while size > 1 {
+        let half = size / 2
+        let mid = base + half
+        if need[mid] > want { base = mid }
+        size -= half
+    }
+    base + (if need[base] > want { 1u64 } else { 0u64 })
+}
+
+priv fn Average.price(a: Average, ahead: [Analysis], prices: [f32; 42]) -> f32 {
+    let need = a.need
+    let count = a.frames
+    for i in 0..ahead.len() {
+        a.add(ahead[i], mut need, mut count)
+    }
+    let span = AVERAGE_SPAN.min(a.seen + ahead.len().to_f32())
+    let want = (a.target - a.debt / span).max(a.target * AVERAGE_FLOOR) * count / a.ratio
+    let l = std.num.clamp(average_need_partition(need[0..LEVELS - 1], want), 1u64, LEVELS - 2)
+    let lo = p_log2(need[l - 1].max(1.0))
+    let hi = p_log2(need[l].max(1.0))
+    let t = if lo > hi { ((lo - p_log2(want.max(1.0))) / (lo - hi)).clamp(-3.0, 3.0) } else { 0.0 }
+    prices[l - 1] * p_pow(prices[l] / prices[l - 1], t)
+}
+
+priv fn Average.expect(a: Average, frames: [Analysis], price: f32, prices: [f32; 42], step: u64) -> f32 {
+    let l = std.num.clamp(std.slice.partition_point(prices, { p => p < price }), 1u64, LEVELS - 2)
+    let t = p_log2(price / prices[l - 1]) / p_log2(prices[l] / prices[l - 1])
+    let sum = -0.0f32
+    let i = 0u64
+    while i < frames.len() {
+        let lo = frames[i].guess[std.num.max(l - 1, frames[i].lowest)].bits
+        let hi = frames[i].guess[std.num.max(l, frames[i].lowest)].bits
+        sum += a.weight(frames[i]) * (lo + t * (hi - lo))
+        i += step
+    }
+    sum
+}
+
+priv fn variable_level(s: Shared, a: Analysis, price: f32, full: bool, most: u64) -> Level {
+    let short = (if a.blocks[0] == .Short { 1.0f32 } else { 0.0f32 })
+        + (if a.blocks[1] == .Short { 1.0f32 } else { 0.0f32 })
+    let p = price * p_pow(s.tables.shape.vbr_short, 0.5 * short)
+    let step = 1.1f32
+    loop {
+        let l = level(s, a, p, full)
+        if (l.point.bytes <= most && l.point.distortion.is_finite()) || p >= DEAR {
+            return l
+        }
+        p = if p < 1e6 * price { p * step } else { DEAR }
+        step *= 1.05
+    }
+}
+
+priv fn variable_code(s: Shared, frames: [Analysis], price: f32, full: bool, most: u64) -> Vec<Level> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(frames.len(), s.threads) { i =>
+        variable_level(s, frames[i], price, full, most)
+    }
+}
+
+priv fn variable_sample(s: Shared, frames: [Analysis], price: f32, full: bool, most: u64, step: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let count = frames.len() / step + (if frames.len() % step != 0 { 1u64 } else { 0u64 })
+    std.tasks.for_n_bounded(count, s.threads) { i =>
+        let l = variable_level(s, frames[i * step], price, full, most)
+        l.point.bytes
+    }
+}
+
+@derive(Copy)
+priv struct AbrStuffing {
+    held: u64
+    lost: u64 = 0
+}
+
+// Count stuffing in larger frames. Stuffing in the smallest frame is
+// unaffected by price and does not count against the weighted data bits.
+@inline
+priv fn AbrStuffing.add(mut s: AbrStuffing, frame: [(u64, u64); 14], bytes: u64) {
+    let k = 0u64
+    while k < KBPS.len() - 1 && s.held + frame[k].0 < bytes {
+        k += 1
+    }
+    let left = (s.held + frame[k].0).saturating_sub(bytes)
+    s.held = std.num.min(left, frame[k].1)
+    if k > 0 { s.lost += left - s.held }
+}
+
+priv fn variable_real(levels: [Level], weights: [f32], frame: [(u64, u64); 14], held: u64) -> f32 {
+    let data = -0.0f32
+    let stuffing = AbrStuffing { held: held }
+    for i in 0..levels.len() {
+        let n = levels[i].point.bytes
+        data += weights[i] * (n.to_f32() * 8.0)
+        stuffing.add(frame, n)
+    }
+    data + stuffing.lost.to_f32() * 8.0
+}
+
+priv fn variable(s: Shared, p: Packer, ahead: [Analysis], chunk: u64, mut average: Average) -> Vec<Level> needs { std.tasks.Tasks } {
+    let most = p.room(320, false)
+    let frames = ahead[0..chunk]
+
+    let future = ahead[chunk..ahead.len()]
+    let frame = [(0u64, 0u64); 14]
+    for i in 0..KBPS.len() {
+        frame[i] = (p.room(KBPS[i], false), p.reservoir(KBPS[i]))
+    }
+    average.learn(frames)
+    let weights: Vec<f32> = Vec.with_capacity(chunk)
+    for i in 0..chunk { weights.push(average.weight(frames[i])) }
+
+    // Find a price where the ratio of real to expected bits agrees with
+    // the average bitrate controller. Steady chunks try a full encode first.
+    let trial = p_log2(average.price(future, s.prices))
+    let low: Option<(f32, f32)> = .None
+    let high: Option<(f32, f32)> = .None
+    if average.seen > chunk.to_f32() {
+        let price = p_exp2(trial)
+        let levels = variable_code(s, frames, price, true, most)
+        average.fit(variable_real(levels, weights, frame, p.held), average.expect(frames, price, s.prices, 1))
+        let off = p_log2(average.price(future, s.prices)) - trial
+        if off.abs() < 0.08 { return levels }
+        if off > 0.0 { low = .Some((trial, off)) } else { high = .Some((trial, off)) }
+        trial += off
+    }
+
+    let stride = if chunk >= 32 { 4u64 } else { 1u64 }
+    let exact = false
+    for _ in 0..ROUNDS_ABR {
+        let price = p_exp2(trial)
+        let sample = variable_sample(s, frames, price, exact, most, stride)
+        let data = -0.0f32
+        let stuffing = AbrStuffing { held: p.held }
+        for i in 0..sample.len() {
+            let n = sample[i]
+            data += weights[i * stride] * (n.to_f32() * 8.0)
+            stuffing.add(frame, n)
+        }
+        let bits = data + stuffing.lost.to_f32() * 8.0
+        average.fit(bits, average.expect(frames, price, s.prices, stride))
+        let off = p_log2(average.price(future, s.prices)) - trial
+        if exact && off.abs() < 0.04 { break }
+        if !exact && off.abs() < 0.08 {
+            // Remove draft bit bias by calibrating with full choices.
+            exact = true
+            low = .None
+            high = .None
+            trial += off
+            continue
+        }
+        if off > 0.0 { low = .Some((trial, off)) } else { high = .Some((trial, off)) }
+        trial = match (low, high) {
+            (.Some((x, a)), .Some((y, b))) => x + (y - x) * (a / (a - b)).clamp(0.1, 0.9)
+            _ => trial + off
+        }
+    }
+
+    let price = p_exp2(trial)
+    let levels = variable_code(s, frames, price, true, most)
+    average.fit(variable_real(levels, weights, frame, p.held), average.expect(frames, price, s.prices, 1))
+    levels
+}
+
+test "average price and strided estimate match the Rust controller" {
+    let prices = [0.0f32; 42]
+    for l in 0..LEVELS { prices[l] = (l + 1).to_f32() * 0.008 }
+    let ahead: Vec<Analysis> = Vec.with_capacity(46)
+    for i in 0..46 {
+        let guess = [Guess { bits: 0.0, distortion: 0.0 }; 42]
+        for l in 0..LEVELS - 1 {
+            guess[l].bits = if i % 7 == 0 {
+                0.0
+            } else if l == 13 {
+                3650.0 + (i * 63 % 380).to_f32()
+            } else {
+                ((41 - l) * (172 + i % 19)).to_f32()
+            }
+        }
+        ahead.push(Analysis { granules: [], blocks: [.Long, .Long], guess: guess, lowest: i % 3, ms: false })
+    }
+    let average = Average.new(128, 32000, 2)
+    average.learn(ahead[0..33])
+    let price = average.price(ahead[33..46], prices)
+    assert average.frames == 28.0
+    assert price.to_bits() == 0x3e139dc7
+    assert average.expect(ahead[0..33], price, prices, 1).to_bits() == 0x47ec554d
+    assert average.expect(ahead[0..33], price, prices, 4).to_bits() == 0x46ec9d3e
+}
+
+test "average bitrate savings and debt are bounded" {
+    let average = Average.new(128, 44100, 2)
+    average.seen = 1500.0
+    for _ in 0..720 { average.book(192.0 * 104.0 * 8.0, 192) }
+    assert average.debt == -150.0 * average.target
+    assert average.target - average.debt / 1500.0 == 1.1 * average.target
+    for _ in 0..720 { average.book(192.0 * 1044.0 * 8.0, 192) }
+    assert average.debt == 0.7 * 1500.0 * average.target
+}

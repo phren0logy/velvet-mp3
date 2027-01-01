@@ -1,0 +1,340 @@
+namespace velvet
+
+// Each state is a possible number of bytes left in the bit reservoir.
+// Keeping the costs (rather than the choices) lets the forward pass use
+// only packed adds and minima. Recover the winning transitions in order
+// on the way back, where ties matter for the bitstream.
+@inline(always) @overflow(wrap)
+priv fn offer(prev: [f32], mut row: [f32], src: u64, dst: u64, count: u64, d: f32) {
+    let add = std.simd.f32x8.splat(d)
+    let i: u64 = 0
+    while i + 8 <= count {
+        let v = std.simd.f32x8.load_slice(prev, src + i) + add
+        let old = std.simd.f32x8.load_slice(row, dst + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(v, old), mut row, dst + i)
+        i += 8
+    }
+    while i < count {
+        let v = prev[src + i] + d
+        if v < row[dst + i] { row[dst + i] = v }
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn minimum(row: [f32], start: u64) -> f32 {
+    let i = start
+    let m = std.simd.f32x8.splat(std.f32.INFINITY)
+    while i + 8 <= row.len() {
+        m = std.simd.f32x8.min(std.simd.f32x8.load_slice(row, i), m)
+        i += 8
+    }
+    let best = std.simd.f32x8.reduce_min(m)
+    while i < row.len() {
+        if row[i] < best { best = row[i] }
+        i += 1
+    }
+    best
+}
+
+priv struct ReservoirScratch {
+    even: Vec<f32> = []
+    odd: Vec<f32> = []
+}
+
+@inline(always) @overflow(wrap)
+priv fn fill_inf(mut row: [f32]) {
+    let inf = std.simd.f32x8.splat(std.f32.INFINITY)
+    let i: u64 = 0
+    while i + 8 <= row.len() {
+        std.simd.f32x8.store_slice(inf, mut row, i)
+        i += 8
+    }
+    while i < row.len() {
+        row[i] = std.f32.INFINITY
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sub_least(mut row: [f32], least: f32) {
+    let vleast = std.simd.f32x8.splat(least)
+    let i: u64 = 0
+    while i + 8 <= row.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row, i) - vleast, mut row, i)
+        i += 8
+    }
+    while i < row.len() {
+        row[i] -= least
+        i += 1
+    }
+}
+
+// Combine the overlapping part of eight (or four) transitions so each
+// group reads and writes a destination vector only once. The fringes
+// and any disjoint transitions still use the single-span operation.
+@overflow(wrap)
+priv fn apply_spans_stack(prev: [f32], mut row: [f32], s_src: [u64; 128], s_dst: [u64; 128], s_end: [u64; 128], s_delta: [f32; 128], n_spans: u64) {
+    let i = 0u64
+    let rlen = row.len()
+    while i + 8 <= n_spans {
+        let lo8 = 0u64
+        let hi8 = rlen
+        for k in 0..8 {
+            let idx = (i + k) & 127
+            lo8 = std.num.max(lo8, s_dst[idx])
+            hi8 = std.num.min(hi8, s_end[idx])
+        }
+        if lo8 + 16 > hi8 { break }
+        let stop = hi8 - (hi8 - lo8) % 8
+        let base = [0u64; 8]
+        for k in 0..8 {
+            let idx = (i + k) & 127
+            let src = s_src[idx]
+            let dst = s_dst[idx]
+            let end = s_end[idx]
+            let d = s_delta[idx]
+            base[k] = src + lo8 - dst
+            if dst < lo8 { offer(prev, mut row, src, dst, lo8 - dst, d) }
+            if end > stop { offer(prev, mut row, src + stop - dst, stop, end - stop, d) }
+        }
+        let d0 = std.simd.f32x8.splat(s_delta[i & 127])
+        let d1 = std.simd.f32x8.splat(s_delta[(i + 1) & 127])
+        let d2 = std.simd.f32x8.splat(s_delta[(i + 2) & 127])
+        let d3 = std.simd.f32x8.splat(s_delta[(i + 3) & 127])
+        let d4 = std.simd.f32x8.splat(s_delta[(i + 4) & 127])
+        let d5 = std.simd.f32x8.splat(s_delta[(i + 5) & 127])
+        let d6 = std.simd.f32x8.splat(s_delta[(i + 6) & 127])
+        let d7 = std.simd.f32x8.splat(s_delta[(i + 7) & 127])
+        let b0 = base[0]
+        let b1 = base[1]
+        let b2 = base[2]
+        let b3 = base[3]
+        let b4 = base[4]
+        let b5 = base[5]
+        let b6 = base[6]
+        let b7 = base[7]
+        let len = stop - lo8
+        let j = 0u64
+        while j + 8 <= len {
+            let m01 = std.simd.f32x8.min(std.simd.f32x8.load_slice(prev, b0 + j) + d0, std.simd.f32x8.load_slice(prev, b1 + j) + d1)
+            let m23 = std.simd.f32x8.min(std.simd.f32x8.load_slice(prev, b2 + j) + d2, std.simd.f32x8.load_slice(prev, b3 + j) + d3)
+            let m45 = std.simd.f32x8.min(std.simd.f32x8.load_slice(prev, b4 + j) + d4, std.simd.f32x8.load_slice(prev, b5 + j) + d5)
+            let m67 = std.simd.f32x8.min(std.simd.f32x8.load_slice(prev, b6 + j) + d6, std.simd.f32x8.load_slice(prev, b7 + j) + d7)
+            let best = std.simd.f32x8.min(std.simd.f32x8.min(m01, m23), std.simd.f32x8.min(m45, m67))
+            let old = std.simd.f32x8.load_slice(row, lo8 + j)
+            std.simd.f32x8.store_slice(std.simd.f32x8.min(best, old), mut row, lo8 + j)
+            j += 8
+        }
+        i += 8
+    }
+    while i + 4 <= n_spans {
+        let lo = 0u64
+        let hi = rlen
+        for k in 0..4 {
+            let idx = (i + k) & 127
+            lo = std.num.max(lo, s_dst[idx])
+            hi = std.num.min(hi, s_end[idx])
+        }
+        if lo + 8 > hi {
+            let idx = i & 127
+            offer(prev, mut row, s_src[idx], s_dst[idx], s_end[idx] - s_dst[idx], s_delta[idx])
+            i += 1
+            continue
+        }
+        let stop = hi - (hi - lo) % 8
+        let base = [0u64; 4]
+        for k in 0..4 {
+            let idx = (i + k) & 127
+            let src = s_src[idx]
+            let dst = s_dst[idx]
+            let end = s_end[idx]
+            let d = s_delta[idx]
+            base[k] = src + lo - dst
+            if dst < lo { offer(prev, mut row, src, dst, lo - dst, d) }
+            if end > stop { offer(prev, mut row, src + stop - dst, stop, end - stop, d) }
+        }
+        let d0 = std.simd.f32x8.splat(s_delta[i & 127])
+        let d1 = std.simd.f32x8.splat(s_delta[(i + 1) & 127])
+        let d2 = std.simd.f32x8.splat(s_delta[(i + 2) & 127])
+        let d3 = std.simd.f32x8.splat(s_delta[(i + 3) & 127])
+        let b0 = base[0]
+        let b1 = base[1]
+        let b2 = base[2]
+        let b3 = base[3]
+        let len = stop - lo
+        let j = 0u64
+        while j + 8 <= len {
+            let a = std.simd.f32x8.load_slice(prev, b0 + j) + d0
+            let b = std.simd.f32x8.load_slice(prev, b1 + j) + d1
+            let c = std.simd.f32x8.load_slice(prev, b2 + j) + d2
+            let d = std.simd.f32x8.load_slice(prev, b3 + j) + d3
+            let best = std.simd.f32x8.min(std.simd.f32x8.min(a, b), std.simd.f32x8.min(c, d))
+            let old = std.simd.f32x8.load_slice(row, lo + j)
+            std.simd.f32x8.store_slice(std.simd.f32x8.min(best, old), mut row, lo + j)
+            j += 8
+        }
+        i += 4
+    }
+    while i < n_spans {
+        let idx = i & 127
+        offer(prev, mut row, s_src[idx], s_dst[idx], s_end[idx] - s_dst[idx], s_delta[idx])
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn advance(prev: [f32], mut row: [f32], points: [Point], cap: u64) {
+    fill_inf(mut row)
+    let limit = prev.len() - 1
+    // Sweep sorted sizes backwards so each suffix cost is read once.
+    let cursor = limit + 1
+    let suffix = std.f32.INFINITY
+    let full = std.f32.INFINITY
+    let s_src = [0u64; 128]
+    let s_dst = [0u64; 128]
+    let s_end = [0u64; 128]
+    let s_delta = [0.0f32; 128]
+    let n_spans: u64 = 0
+    let plen = points.len()
+    for rev in 0..plen {
+        let p = points[plen - 1 - rev]
+        if !p.distortion.is_finite() { continue }
+        let size = p.bytes
+        if size > limit + cap { continue }
+        let src = size.saturating_sub(cap)
+        let dst = cap.saturating_sub(size)
+        if dst < limit {
+            let n = std.num.min(limit - dst, limit + 1 - src)
+            // A frame currently has at most 42 originals and 3^4 combinations.
+            // Flush a full batch if a larger frontier is supplied.
+            if n_spans == 128 {
+                apply_spans_stack(prev, mut row, s_src, s_dst, s_end, s_delta, n_spans)
+                n_spans = 0
+            }
+            let idx = n_spans & 127
+            s_src[idx] = src
+            s_dst[idx] = dst
+            s_end[idx] = dst + n
+            s_delta[idx] = p.distortion
+            n_spans += 1
+        }
+        if size <= cap {
+            let first = (limit + size).saturating_sub(cap)
+            if first > cursor {
+                suffix = std.f32.INFINITY
+                cursor = limit + 1
+            }
+            if first < cursor {
+                suffix = std.f32.min(suffix, minimum(prev[0..cursor], first))
+                cursor = first
+            }
+            full = std.f32.min(full, suffix + p.distortion)
+        }
+    }
+    apply_spans_stack(prev, mut row, s_src, s_dst, s_end, s_delta, n_spans)
+    row[limit] = full
+    let least = minimum(row, 0)
+    assert least.is_finite()
+    sub_least(mut row, least)
+}
+
+@overflow(wrap)
+priv fn allocate_frames_with(points: [Vec<Point>], capacity: [u64], held: u64, reservoir: u64, mut scratch: ReservoirScratch) -> Vec<u64> {
+    let n = points.len()
+    let limit = reservoir
+    let picks = Vec.filled(n, 0u64)
+    let states = limit + 1
+    let even_need = (n / 2 + 1) * states
+    let odd_need = ((n + 1) / 2) * states
+    if scratch.even.len() < even_need {
+        scratch.even.reserve(even_need - scratch.even.len())
+        while scratch.even.len() < even_need { scratch.even.push(0.0) }
+    }
+    if scratch.odd.len() < odd_need {
+        scratch.odd.reserve(odd_need - scratch.odd.len())
+        while scratch.odd.len() < odd_need { scratch.odd.push(0.0) }
+    }
+    fill_inf(mut scratch.even.items.slice_mut(0, states))
+    scratch.even[held] = 0.0
+    for f in 0..n {
+        let start = (f / 2) * states
+        let end = start + states
+        if f % 2 == 0 {
+            advance(scratch.even[start..end], mut scratch.odd.items.slice_mut(start, end), points[f], capacity[f])
+        } else {
+            advance(scratch.odd[start..end], mut scratch.even.items.slice_mut(end, end + states), points[f], capacity[f])
+        }
+    }
+    let last = if n % 2 == 0 { scratch.even.view_of() } else { scratch.odd.view_of() }
+    let r: u64 = 0
+    while last[n / 2 * states + r] != 0.0 { r += 1 }
+    for rev in 0..n {
+        let f = n - 1 - rev
+        let cap = capacity[f]
+        let start = (f / 2) * states
+        let prev = if f % 2 == 0 { scratch.even[start..start + states] } else { scratch.odd[start..start + states] }
+        let best = std.f32.INFINITY
+        let from: u64 = 0
+        let fpts: [Point] = points[f]
+        for i in 0..fpts.len() {
+            let p = fpts[i]
+            let total = r + p.bytes
+            if total > cap + limit || (r != limit && total < cap) { continue }
+            let pos = total.saturating_sub(cap)
+            let cost = if r == limit { minimum(prev, pos) } else { prev[pos] }
+            let v = cost + p.distortion
+            if v < best {
+                best = v
+                picks[f] = i
+                from = pos
+                if r == limit {
+                    while prev[from] != cost { from += 1 }
+                }
+            }
+        }
+        assert best.is_finite()
+        r = from
+    }
+    picks
+}
+
+
+priv fn allocate_frames(points: [Vec<Point>], capacity: [u64], held: u64, reservoir: u64) -> Vec<u64> {
+    let scratch = ReservoirScratch {}
+    return allocate_frames_with(points, capacity, held, reservoir, mut scratch)
+}
+
+test "saved bytes pay for a later frame" {
+    let frames: Vec<Vec<Point>> = [
+        [Point { level: 1, bytes: 1, distortion: 1.0 }, Point { level: 0, bytes: 3, distortion: 0.0 }],
+        [Point { level: 1, bytes: 2, distortion: 4.0 }, Point { level: 0, bytes: 5, distortion: 0.0 }],
+    ]
+    let picks = allocate_frames(frames, [3, 3], 0, 2)
+    assert picks[0] == 0 && picks[1] == 1
+}
+
+test "grouped reservoir updates match a scalar pass" (seed: u64, mut random: std.Tape) {
+    let limit = if seed == 0 { 0u64 } else { random.pick(512) }
+    let cap = random.pick(600)
+    let prev = Vec.with_capacity<f32>(limit + 1)
+    for _ in 0..=limit { prev.push(random.pick(80).to_f32()) }
+    let expected = Vec.filled(limit + 1, std.f32.INFINITY)
+    let actual = Vec.filled(limit + 1, -1.0f32)
+    let points: Vec<Point> = []
+    let count = if seed % 4 == 1 { 160u64 } else { 36u64 }
+    for i in 0..count {
+        let size = if i == 0 { 0u64 } else if count > 128 { cap + random.pick(8) } else { random.pick(1024) }
+        let d = random.pick(20).to_f32()
+        points.push(Point { level: i, bytes: size, distortion: d })
+        for r in 0..=limit {
+            if r + cap < size { continue }
+            let dest = std.num.min(limit, r + cap - size)
+            expected[dest] = std.f32.min(expected[dest], prev[r] + d)
+        }
+    }
+    let least = std.f32.INFINITY
+    for x in expected { least = std.f32.min(least, x) }
+    advance(prev, mut actual.items.slice_mut(0, limit + 1), points, cap)
+    for i in 0..=limit { assert actual[i] == expected[i] - least }
+}

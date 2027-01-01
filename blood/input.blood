@@ -1,0 +1,561 @@
+namespace velvet
+
+// Format parsing borrows the file. The only sample buffers are the planar
+// channels handed to the encoder.
+priv struct Audio {
+    rate: u32
+    channels: Vec<Vec<f32>>
+    declared: Option<u64>
+}
+
+priv struct AudioError { reason: str }
+
+@derive(Copy)
+priv struct PcmFormat {
+    rate: u32
+    count: u64
+    width: u64
+    big: bool = false
+    floating: bool = false
+    unsigned: bool = false
+}
+
+@inline
+priv fn PcmFormat.sample(fmt: PcmFormat, b: [u8], i: u64) -> f32 {
+    match fmt.width {
+        1 => if fmt.unsigned { (b[i].to_f32() - 128.0) / 128.0 }
+             else { b[i].to_i8().to_f32() / 128.0 },
+        2 => {
+            let x = if fmt.big { std.bytes.load_u16_be(b, i) } else { std.bytes.load_u16_le(b, i) }
+            x.to_i16().to_f32() / 32768.0
+        },
+        3 => {
+            let x = if fmt.big { std.bytes.load_u24_be(b, i) } else { std.bytes.load_u24_le(b, i) }
+            ((x << 8).to_i32() >> 8).to_f32() / 8388608.0
+        },
+        4 => {
+            let x = if fmt.big { std.bytes.load_u32_be(b, i) } else { std.bytes.load_u32_le(b, i) }
+            if fmt.floating { std.f32.from_bits(x) } else { x.to_i32().to_f32() / 2147483648.0 }
+        },
+        _ => {
+            let x = if fmt.big { std.bytes.load_u64_be(b, i) } else { std.bytes.load_u64_le(b, i) }
+            std.f64.from_bits(x).to_f32()
+        },
+    }
+}
+
+pub fn PcmFormat.decode(fmt: PcmFormat, b: [u8], length: Option<u64>, mono: bool) -> Audio fails { AudioError } {
+    if fmt.count == 0 || fmt.count > 2 { fail AudioError { reason: "only one or two channels are supported" } }
+    let stride = fmt.width * fmt.count
+    let n = b.len() / stride
+    let declared: Option<u64> = if length is .Some(size) { .Some(size / stride) } else { .None }
+    let left = Vec.filled(n, 0.0f32)
+    let right = Vec.filled(if fmt.count == 2 && !mono { n } else { 0 }, 0.0f32)
+    // A packed little-endian stereo frame fills one i32 lane. Shift each
+    // half through the sign bit to deinterleave eight sample pairs at once.
+    if fmt.width == 2 && !fmt.big && fmt.count == 2 {
+        let hi = std.simd.i32x8.splat(16)
+        let scale = std.simd.f32x8.splat(1.0 / 32768.0)
+        let raw = b[0..n * 4]
+        let i = 0u64
+        if mono {
+            let half = std.simd.f32x8.splat(0.5)
+            let l_dst = left.items.slice_mut(0, n)
+            while i + 8 <= n {
+                let pairs = std.simd.i32x8.load(raw, i * 4)
+                let l = ((pairs << hi) >> hi).to_f32() * scale
+                let r = (pairs >> hi).to_f32() * scale
+                std.simd.f32x8.store_slice((l + r) * half, mut l_dst, i)
+                i += 8
+            }
+        } else {
+            let l_dst = left.items.slice_mut(0, n)
+            let r_dst = right.items.slice_mut(0, n)
+            while i + 16 <= n {
+                let p0 = std.simd.i32x8.load(raw, i * 4)
+                let p1 = std.simd.i32x8.load(raw, i * 4 + 32)
+                std.simd.f32x8.store_slice(((p0 << hi) >> hi).to_f32() * scale, mut l_dst, i)
+                std.simd.f32x8.store_slice((p0 >> hi).to_f32() * scale, mut r_dst, i)
+                std.simd.f32x8.store_slice(((p1 << hi) >> hi).to_f32() * scale, mut l_dst, i + 8)
+                std.simd.f32x8.store_slice((p1 >> hi).to_f32() * scale, mut r_dst, i + 8)
+                i += 16
+            }
+            while i + 8 <= n {
+                let pairs = std.simd.i32x8.load(raw, i * 4)
+                std.simd.f32x8.store_slice(((pairs << hi) >> hi).to_f32() * scale, mut l_dst, i)
+                std.simd.f32x8.store_slice((pairs >> hi).to_f32() * scale, mut r_dst, i)
+                i += 8
+            }
+        }
+        while i < n {
+            let l = std.bytes.load_u16_le(b, i * 4).to_i16().to_f32() / 32768.0
+            let r = std.bytes.load_u16_le(b, i * 4 + 2).to_i16().to_f32() / 32768.0
+            left[i] = if mono { 0.5 * (l + r) } else { l }
+            if !mono { right[i] = r }
+            i += 1
+        }
+    } else if fmt.count == 1 {
+        for i in 0..n { left[i] = fmt.sample(b, i * stride) }
+    } else if mono {
+        for i in 0..n {
+            let at = i * stride
+            left[i] = 0.5 * (fmt.sample(b, at) + fmt.sample(b, at + fmt.width))
+        }
+    } else {
+        for i in 0..n {
+            let at = i * stride
+            left[i] = fmt.sample(b, at)
+            right[i] = fmt.sample(b, at + fmt.width)
+        }
+    }
+    let channels: Vec<Vec<f32>> = [move left]
+    if fmt.count == 2 && !mono { channels.push(move right) }
+    Audio { rate: fmt.rate, channels: move channels, declared }
+}
+
+priv fn wav_format(b: [u8]) -> PcmFormat fails { AudioError } {
+    let tag = std.bytes.load_u16_le(b, 0)
+    if tag == 0xfffe && b.len() >= 26 { tag = std.bytes.load_u16_le(b, 24) }
+    let count = std.bytes.load_u16_le(b, 2).to_u64()
+    let rate = std.bytes.load_u32_le(b, 4)
+    let block = std.bytes.load_u16_le(b, 12).to_u64()
+    let bits = std.bytes.load_u16_le(b, 14).to_u64()
+    let width = (bits + 7) / 8
+    // Padding is below the sample. Read its entire container, including padding.
+    if count > 0 && block > width * count {
+        if block % count != 0 { fail AudioError { reason: "block size does not divide into channels" } }
+        width = block / count
+    }
+    let integer = tag == 1 && bits > 0 && width <= 4 && (bits > 8 || width == 1)
+    let floating = tag == 3 && (width == 4 || width == 8) && bits == width * 8
+    if !integer && !floating { fail AudioError { reason: "unsupported WAV format $tag, $bits bits in $width bytes" } }
+    PcmFormat { rate, count, width, floating, unsigned: width == 1 }
+}
+
+@derive(Copy)
+priv struct WavHeader {
+    long: bool
+    whole: u64
+    size64: u64 = 0
+    fmt: Option<PcmFormat> = .None
+}
+
+priv fn is_wave_signature(b: [u8]) -> bool {
+    std.slice.eq(b, b"RIFF") || std.slice.eq(b, b"RF64") || std.slice.eq(b, b"BW64")
+}
+
+priv fn WavHeader.parse(b: [u8]) -> WavHeader fails { AudioError } {
+    if b.len() < 12 || !std.slice.eq(b[8..12], b"WAVE") { fail AudioError { reason: "not a WAV file" } }
+    let long = !std.slice.eq(b[0..4], b"RIFF")
+    let whole = if long { 0u64 } else { std.bytes.load_u32_le(b, 4).to_u64() }
+    WavHeader { long, whole }
+}
+
+priv fn WavHeader.chunk(mut h: WavHeader, name: [u8], body: [u8]) fails { AudioError } {
+    if body.len() < 16 { return }
+    if std.slice.eq(name, b"ds64") {
+        if h.long { h.whole = std.bytes.load_u64_le(body, 0) }
+        h.size64 = std.bytes.load_u64_le(body, 8)
+    } else if std.slice.eq(name, b"fmt ") {
+        h.fmt = .Some(wav_format(body)?)
+    }
+}
+
+// An empty chunk in a file of known size has zero samples. A pipe can
+// signal an unknown length with all ones or two zero sizes.
+priv fn WavHeader.data(h: WavHeader, n: u64) -> (PcmFormat, Option<u64>) fails { AudioError } {
+    let .Some(fmt) = h.fmt else { fail AudioError { reason: "no format before the data" } }
+    if fmt.count == 0 || fmt.count > 2 { fail AudioError { reason: "only one or two channels are supported" } }
+    if n == 0xffffffff {
+        if h.long && h.size64 > 0 { return (fmt, .Some(h.size64)) }
+        return (fmt, .None)
+    }
+    if n == 0 && (h.whole == 0 || h.whole == 0xffffffff) { return (fmt, .None) }
+    (fmt, .Some(n))
+}
+
+priv fn wav_layout(b: [u8]) -> Option<(PcmFormat, u64, Option<u64>)> fails { AudioError } {
+    let header = WavHeader.parse(b)?
+    let i: u64 = 12
+    while i + 8 <= b.len() {
+        let name = b[i..i+4]
+        let n = std.bytes.load_u32_le(b, i+4).to_u64()
+        i += 8
+        if std.slice.eq(name, b"data") {
+            let (fmt, length) = header.data(n)?
+            return .Some((fmt, i, length))
+        }
+        if n <= b.len() - i { header.chunk(name, b[i..i+n])? }
+        i += n + (n & 1)
+    }
+    .None
+}
+
+priv fn parse_wav(b: [u8], mono: bool) -> Audio fails { AudioError } {
+    let .Some((fmt, start, length)) = wav_layout(b)? else { fail AudioError { reason: "no audio data" } }
+    let size = std.num.min(length ?? std.u64.MAX, b.len() - start)
+    fmt.decode(b[start..start + size], length, mono)?
+}
+
+priv fn read_stdin_to(mut buf: std.bytes.Bytes, size: u64) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while buf.len() < size {
+        let remaining = size - buf.len()
+        if std.sys.Stdio.read_in_max(mut buf, remaining)? == 0 { return false }
+    }
+    true
+}
+
+priv fn skip_stdin(count: u64) needs { std.sys.Stdio } fails { std.sys.IoError, AudioError } {
+    let left = count
+    let buf = std.bytes.Bytes.new()
+    while left != 0 {
+        buf.clear()
+        let got = std.sys.Stdio.read_in_max(mut buf, std.num.min(left, 65536))?
+        if got == 0 { fail AudioError { reason: "the file ends too early" } }
+        left -= got
+    }
+}
+
+// Read only the bytes needed to identify the next format, even if a
+// metadata tag is very large. Leave the first non-tag bytes for the caller.
+priv fn stdin_signature() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError, AudioError } {
+    let b = std.bytes.Bytes.new()
+    if !read_stdin_to(mut b, 4)? { fail AudioError { reason: "neither WAV, AIFF nor FLAC" } }
+    if std.slice.eq(b.view_range(0, 3), b"ID3") {
+        if !read_stdin_to(mut b, 10)? { fail AudioError { reason: "the file ends too early" } }
+        skip_stdin(id3_end(b) - 10)?
+        b.clear()
+        if !read_stdin_to(mut b, 4)? { fail AudioError { reason: "the file ends too early" } }
+    }
+    b
+}
+
+// Leave stdin at the first PCM byte; never buffer more than the first
+// 26 bytes of a metadata chunk, including WAVE_FORMAT_EXTENSIBLE.
+priv fn stdin_wav(move prefix: std.bytes.Bytes) -> (PcmFormat, Option<u64>)
+    needs { std.sys.Stdio } fails { std.sys.IoError, AudioError } {
+    if !read_stdin_to(mut prefix, 12)? { fail AudioError { reason: "not a WAV file" } }
+    let header = WavHeader.parse(prefix)?
+    let body = std.bytes.Bytes.new()
+    loop {
+        prefix.clear()
+        if !read_stdin_to(mut prefix, 8)? { fail AudioError { reason: "no audio data" } }
+        let name = prefix.view_range(0, 4)
+        let n = std.bytes.load_u32_le(prefix, 4).to_u64()
+        if std.slice.eq(name, b"data") { return header.data(n)? }
+        body.clear()
+        let needed = std.num.min(n, 26)
+        if !read_stdin_to(mut body, needed)? { fail AudioError { reason: "the file ends too early" } }
+        header.chunk(name, body)?
+        skip_stdin(n + (n & 1) - needed)?
+    }
+}
+
+priv fn parse_aiff(b: [u8], mono: bool) -> Audio fails { AudioError } {
+    if b.len() < 12 || (!std.slice.eq(b[8..12], b"AIFF") && !std.slice.eq(b[8..12], b"AIFC")) {
+        fail AudioError { reason: "not an AIFF file" }
+    }
+    // SSND is allowed to precede COMM. Keep its offset, not a second copy.
+    let sound: u64 = 0
+    let size: u64 = 0
+    let frames: u64 = 0
+    let fmt: Option<PcmFormat> = .None
+    let i: u64 = 12
+    while i + 8 <= b.len() {
+        let name = b[i..i+4]
+        let n = std.bytes.load_u32_be(b, i+4).to_u64()
+        i += 8
+        if std.slice.eq(name, b"COMM") && n >= 18 && i + 18 <= b.len() {
+            let count = std.bytes.load_u16_be(b, i).to_u64()
+            frames = std.bytes.load_u32_be(b, i+2).to_u64()
+            let bits = std.bytes.load_u16_be(b, i+6).to_u64()
+            let e = std.bytes.load_u16_be(b, i+8).to_i32() - 16383
+            if e < 0 || e >= 32 { fail AudioError { reason:"invalid AIFF sample rate" } }
+            let rate = (std.bytes.load_u64_be(b, i+10) >> (63 - e).to_u64()).to_u32()
+            let code: [u8] = if n >= 22 && i + 22 <= b.len() { b[i+18..i+22] } else { b"NONE" }
+            let little = std.slice.eq(code, b"sowt") && bits == 16
+            let integer = bits > 0 && bits <= 32 && (std.slice.eq(code, b"NONE") ||
+                (std.slice.eq(code, b"twos") && bits <= 16) || little ||
+                (std.slice.eq(code, b"in24") && bits > 16 && bits <= 24) || (std.slice.eq(code, b"in32") && bits > 24))
+            let single = std.slice.eq(code, b"fl32") || std.slice.eq(code, b"FL32")
+            let double = std.slice.eq(code, b"fl64") || std.slice.eq(code, b"FL64")
+            if !integer && !single && !double { fail AudioError { reason: "unsupported AIFF sample format" } }
+            let width = if single { 4u64 } else if double { 8u64 } else { (bits + 7) / 8 }
+            fmt = .Some(PcmFormat { rate, count, width, big: !little, floating: !integer })
+        } else if std.slice.eq(name, b"SSND") && sound == 0 {
+            sound = i
+            size = n
+        }
+        if sound > 0 {
+            if fmt is .Some(f) {
+                if sound + 8 > b.len() { fail AudioError { reason: "the file ends too early" } }
+                let from = sound + 8 + std.bytes.load_u32_be(b, sound).to_u64()
+                let len = if size < 8 { std.u64.MAX } else { (sound + size).saturating_sub(from) }
+                if frames > 0 { len = std.num.min(len, frames * f.width * f.count) }
+                let length: Option<u64> = if len == std.u64.MAX { .None } else { .Some(len) }
+                let at = std.num.min(from, b.len())
+                return f.decode(b[at..at + std.num.min(len, b.len() - at)], length, mono)?
+            }
+        }
+        i += n + (n & 1)
+    }
+    fail AudioError { reason: "missing AIFF format or audio data" }
+}
+
+priv fn id3_end(data: [u8]) -> u64 {
+    let size: u64 = 0
+    for j in 6..10 { size = (size << 7) | (data[j] & 127).to_u64() }
+    size + if data[3] == 4 && data[5] & 16 != 0 { 20 } else { 10 }
+}
+
+priv fn read_audio(data: [u8], mono: bool) -> Audio fails { AudioError } {
+    let pos = if data.len() >= 10 && std.slice.eq(data[0..3], b"ID3") { id3_end(data) } else { 0u64 }
+    if pos + 4 <= data.len() {
+        let head = data[pos..pos+4]
+        if is_wave_signature(head) {
+            return parse_wav(data[pos..data.len()], mono)?
+        }
+        if std.slice.eq(head, b"FORM") { return parse_aiff(data[pos..data.len()], mono)? }
+        if std.slice.eq(head, b"fLaC") { return parse_flac(data[pos..data.len()], mono)? }
+    }
+    fail AudioError { reason: "neither WAV, AIFF nor FLAC" }
+}
+
+// Native FLAC (RFC 9639). The input is borrowed and compressed frame
+// lengths are checked against STREAMINFO, frame numbers and the CRC.
+priv const FLAC_DAMAGED: str = "the FLAC file is damaged"
+
+@derive(Copy)
+priv struct FlacBits {
+    data: [u8]
+    pos: u64 = 0
+    acc: u64 = 0
+    n: u64 = 0
+}
+
+// At most 33 bits (the extra sign bit for a stereo difference).
+@inline(always)
+priv fn FlacBits.get(mut r: FlacBits, bits: u64) -> u64 fails { AudioError } {
+    while r.n < bits {
+        if r.pos == r.data.len() { fail AudioError { reason: "the file ends too early" } }
+        r.acc = (r.acc << 8) | r.data[r.pos].to_u64()
+        r.pos += 1
+        r.n += 8
+    }
+    r.n -= bits
+    (r.acc >> r.n) & ((1u64 << bits) - 1)
+}
+
+@inline
+priv fn FlacBits.signed(mut r: FlacBits, bits: u64) -> i64 fails { AudioError } {
+    if bits == 0 { return 0 }
+    let v = r.get(bits)?
+    ((v << (64 - bits)).to_i64()) >> (64 - bits).to_i64()
+}
+
+@inline
+priv fn FlacBits.unary(mut r: FlacBits) -> u64 fails { AudioError } {
+    let zeros: u64 = 0
+    loop {
+        let rest = r.acc & ((1u64 << r.n) - 1)
+        if rest != 0 {
+            let at = 63 - rest.leading_zeros()
+            zeros += r.n - 1 - at
+            r.n = at
+            return zeros
+        }
+        zeros += r.n
+        if zeros > 0xffffffff || r.pos == r.data.len() { fail AudioError { reason: FLAC_DAMAGED } }
+        r.acc = r.data[r.pos].to_u64()
+        r.pos += 1
+        r.n = 8
+    }
+}
+
+priv fn FlacBits.number(mut r: FlacBits) -> u64 fails { AudioError } {
+    let lead = r.get(8)?
+    let count = (lead ^ 255).to_u8().leading_zeros().to_u64()
+    if count == 1 || count == 8 { fail AudioError { reason: FLAC_DAMAGED } }
+    let v = lead & (127u64 >> count)
+    for i in 1..count {
+        let b = r.get(8)?
+        if b >> 6 != 2 { fail AudioError { reason: FLAC_DAMAGED } }
+        v = (v << 6) | (b & 63)
+    }
+    v
+}
+
+priv fn FlacBits.residual(mut r: FlacBits, order: u64, mut samples: [i64]) fails { AudioError } {
+    let method = r.get(2)?
+    let parts = 1u64 << r.get(4)?
+    let len = samples.len() / parts
+    if method > 1 || samples.len() % parts != 0 || len < order { fail AudioError { reason: FLAC_DAMAGED } }
+    let width = 4 + method
+    for part in 0..parts {
+        let start = if part == 0 { order } else { part * len }
+        let end = (part + 1) * len
+        let k = r.get(width)?
+        if k == (1u64 << width) - 1 {
+            let bits = r.get(5)?
+            for i in start..end { samples[i] = r.signed(bits)? }
+        } else {
+            for i in start..end {
+                let value = (r.unary()? << k) | r.get(k)?
+                samples[i] = (value >> 1).to_i64() ^ -(value & 1).to_i64()
+            }
+        }
+    }
+}
+
+priv fn FlacBits.channel(mut r: FlacBits, depth: u64, mut x: [i64]) fails { AudioError } {
+    let kind = r.get(7)?
+    let wasted = if r.get(1)? == 1 { r.unary()? + 1 } else { 0u64 }
+    if wasted >= depth { fail AudioError { reason: FLAC_DAMAGED } }
+    let bits = depth - wasted
+    if kind == 0 {
+        let value = r.signed(bits)?
+        std.slice.fill(mut x, value)
+    } else if kind == 1 {
+        for i in 0..x.len() { x[i] = r.signed(bits)? }
+    } else {
+        let fixed = kind >= 8 && kind <= 12
+        if !fixed && (kind < 32 || kind > 63) { fail AudioError { reason: FLAC_DAMAGED } }
+        let order = if fixed { kind - 8 } else { kind - 31 }
+        if order > x.len() { fail AudioError { reason: FLAC_DAMAGED } }
+        for i in 0..order { x[i] = r.signed(bits)? }
+        let weights = [0i64; 32]
+        let shift: u64 = 0
+        if fixed {
+            let coeff: [[i64;4];5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+            for j in 0..order { weights[j] = coeff[order][j] }
+        } else {
+            let precision = r.get(4)? + 1
+            shift = r.get(5)?
+            if precision == 16 || shift > 15 { fail AudioError { reason: FLAC_DAMAGED } }
+            for j in 0..order { weights[j] = r.signed(precision)? }
+        }
+        r.residual(order, mut x)?
+        for i in order..x.len() {
+            let sum: i64 = 0
+            for j in 0..order {
+                sum = sum.wrapping_add(weights[j].wrapping_mul(x[i-1-j]))
+            }
+            // Bound growth even on malformed predictors.
+            x[i] = std.num.clamp((sum >> shift.to_i64()).wrapping_add(x[i]), -8589934592, 8589934592)
+        }
+    }
+    if wasted != 0 { for i in 0..x.len() { x[i] <<= wasted.to_i64() } }
+}
+
+// FLAC uses the non-reflected CRC, unlike MPEG audio.
+priv fn flac_crc_table() -> [u16;256] {
+    let table = [0u16;256]
+    for i in 0..256 {
+        let c = i.to_u16() << 8
+        for j in 0..8 { c = (c << 1) ^ (if c >> 15 == 1 { 0x8005u16 } else { 0u16 }) }
+        table[i] = c
+    }
+    table
+}
+
+priv fn FlacBits.frame(mut r: FlacBits, number: u64, stream_depth: u64, count: u64,
+                       crc_table: [u16;256], mut left: Vec<f32>, mut right: Vec<f32>, mono: bool) fails { AudioError } {
+    let start = r.pos
+    let head = r.get(16)?
+    if head >> 1 != 0x7ffc { fail AudioError { reason: FLAC_DAMAGED } }
+    let block = r.get(4)?
+    let rate = r.get(4)?
+    let layout = r.get(4)?
+    let code = r.get(3)?
+    let reserved = r.get(1)?
+    let expected = if head & 1 == 1 { left.len() } else { number }
+    if reserved != 0 || r.number()? != expected || block == 0 { fail AudioError { reason: FLAC_DAMAGED } }
+    let n = if block == 1 { 192u64 } else if block <= 5 { 576u64 << (block - 2) }
+            else if block == 6 { r.get(8)? + 1 } else if block == 7 { r.get(16)? + 1 }
+            else { 256u64 << (block - 8) }
+    if rate >= 12 { let _rate = r.get(if rate == 12 { 8 } else { 16 })? }
+    let _header_crc = r.get(8)?
+    let depths: [u64;8] = [stream_depth, 8, 12, 0, 16, 20, 24, 32]
+    let depth = depths[code]
+    let own = if layout < 8 { layout + 1 } else { 2u64 }
+    if depth < 4 || count != own || layout > 10 { fail AudioError { reason: FLAC_DAMAGED } }
+    let x = Vec.filled(n, 0i64)
+    let y = Vec.filled(if count == 2 { n } else { 0 }, 0i64)
+    r.channel(if layout == 9 { depth + 1 } else { depth }, mut x[0..n])?
+    if count == 2 {
+        r.channel(if layout == 8 || layout == 10 { depth + 1 } else { depth }, mut y[0..n])?
+    }
+    r.n = 0
+    let _frame_crc = r.get(16)?
+    let crc: u16 = 0
+    for byte in r.data[start..r.pos] {
+        crc = crc_table[((crc >> 8) ^ byte.to_u16()).to_u64()] ^ (crc << 8)
+    }
+    if crc != 0 { fail AudioError { reason: FLAC_DAMAGED } }
+    let scale = 1.0f32 / (1u64 << (depth - 1)).to_f32()
+    left.reserve(n)
+    if count == 1 {
+        for value in x { left.push(value.to_f32() * scale) }
+        return
+    }
+    if !mono { right.reserve(n) }
+    for i in 0..n {
+        let a = x[i]
+        let b = y[i]
+        if layout == 8 { b = a.wrapping_sub(b) }
+        if layout == 9 { a = a.wrapping_add(b) }
+        if layout == 10 {
+            let mid = (a << 1) | (b & 1)
+            a = mid.wrapping_add(b) >> 1
+            b = mid.wrapping_sub(b) >> 1
+        }
+        let l = a.to_f32() * scale
+        let rr = b.to_f32() * scale
+        if mono { left.push(0.5 * (l + rr)) } else {
+            left.push(l)
+            right.push(rr)
+        }
+    }
+}
+
+priv fn parse_flac(b: [u8], mono: bool) -> Audio fails { AudioError } {
+    let at: u64 = 4
+    let info: Option<u64> = .None
+    loop {
+        if at + 4 > b.len() { fail AudioError { reason: "the file ends too early" } }
+        let tag = b[at]
+        let n = std.bytes.load_u24_be(b, at + 1).to_u64()
+        at += 4
+        if at + n > b.len() { fail AudioError { reason: "the file ends too early" } }
+        if tag & 127 == 0 && n >= 34 { info = .Some(std.bytes.load_u64_be(b, at + 10)) }
+        at += n
+        if tag >= 128 { break }
+    }
+    let .Some(stream) = info else { fail AudioError { reason: "no stream information in the FLAC file" } }
+    let rate = (stream >> 44).to_u32()
+    let total = stream & 0xfffffffff
+    let bits = ((stream >> 36) & 31) + 1
+    let count = ((stream >> 41) & 7) + 1
+    if count > 2 { fail AudioError { reason: "only one or two channels are supported" } }
+    let r = FlacBits { data: b, pos: at }
+    let crc_table = flac_crc_table()
+    let frames: u64 = 0
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    while r.pos < b.len() && b[r.pos] == 255 {
+        r.frame(frames, bits, count, crc_table, mut left, mut right, mono)?
+        if total > 0 && left.len() > total { fail AudioError { reason: "the FLAC file has more samples than it says" } }
+        frames += 1
+    }
+    let tail = b[r.pos..b.len()]
+    if tail.len() != 128 || !std.slice.eq(tail[0..3], b"TAG") {
+        for byte in tail { if byte != 0 { fail AudioError { reason: FLAC_DAMAGED } } }
+    }
+    if total > 0 && left.len() != total {
+        fail AudioError { reason: "the FLAC file ends too early, after ${left.len()} of $total samples" }
+    }
+    let channels: Vec<Vec<f32>> = [move left]
+    if count == 2 && !mono { channels.push(move right) }
+    Audio { rate, channels: move channels, declared: if total == 0 { .None } else { .Some(total) } }
+}

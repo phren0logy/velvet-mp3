@@ -1,0 +1,73 @@
+namespace velvet
+
+test "polish leaves a rejected trial untouched" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let g = Granule { layout: Layout.new(.Long, 0, t.shape), curves: Vec.filled(22, Curve {}) }
+    let c = Choice { gain: 210, compress: 15, distortion: 1.0 }
+    c.ix[0] = 1
+    let state = [(0.0f32, 0.0f32); 39]
+    state[0] = (1.0, 1.0)
+    let d = [0.0f32; 39]
+    d[0] = 1.0
+    assert !polish(g, t, mut c, 1.0, mut state, mut d)
+    assert c.ix[0] == 1 && c.distortion == 1.0
+    assert state[0].0 == 1.0 && state[0].1 == 1.0 && d[0] == 1.0
+}
+
+test "trim handles a split quad and undo overflow" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let layout = Layout.new(.Long, 0, t.shape)
+    let g = Granule { layout: layout }
+    let ix = [0u16; 576]
+    for i in 0..82 { ix[i] = 1 }
+    let coding = Coding { big_values: 1, table: [1, 1, 1], quads: 20, quad_table: 1 }
+    let undo = [(0u16, 0u16); 64]
+    let n: u64 = 0
+    let more: Vec<(u16, u16)> = []
+    let state = [(0.0f32, 100.0f32); 39]
+    for b in 0..layout.nbands {
+        g.weight[b] = Weight { power: 1.0, scale: 1.0, matter: 1.0, noise: 1.0 }
+        g.layout.band_lift[b] = (b & 1) != 0
+    }
+    let (saved, replan, changed) = trim_fused(g, t, 1.0, coding, [1.0; 39], [1; 39], mut state, mut ix, mut undo, mut n, mut more)
+    assert saved == 84 && replan
+    assert n == 64 && more.len() == 18
+    for i in 0..82 {
+        let rec = if i < 64 { undo[i] } else { more[i - 64] }
+        assert ix[i] == 0 && rec.0 == i.to_u16() && rec.1 == 1
+    }
+    for b in 0..layout.nbands {
+        let count = std.num.min(layout.edges[b + 1], 82) - std.num.min(layout.edges[b], 82)
+        assert ((changed >> b) & 1 != 0) == (count != 0)
+        assert state[b].1 == 100.0 - count.to_f32()
+    }
+}
+
+// Values from the portable Rust code_band. Six lines exercise both the
+// four-wide loop and the final pair. Book 1 needs a fallback for escapes.
+test "band polish prices a partial quad and a replacement table" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let g = Granule { layout: Layout.new(.Long, 0, t.shape) }
+    let b = 6u64
+    let start = g.layout.edges[b]
+    g.weight[b] = Weight { scale: 0.71, noise: 0.28, energy: 0.1, loss: 1.03, matter: 0.63, power: 0.86 }
+    let out = [0u16; 6]
+    for peak in [1.0f32, 20.0] {
+        for k in 0..6 {
+            g.abs_x[start + k] = [0.62f32, 0.79, 0.89, 0.31, 1.01, 0.53][k] * peak
+            g.root[start + k] = [0.72f32, 0.84, 0.91, 0.45, 1.0, 0.62][k] * peak
+        }
+        g.peak_root[b] = peak
+        let table: Option<u8> = if peak == 1.0 { .None } else { .Some(1) }
+        let (j, st, d) = code_band(g, t, b, 0, table, 0.09, mut out)
+        if peak == 1.0 {
+            for i in 0..6 { assert out[i] == [0u16, 0, 0, 0, 1, 0][i] }
+            assert j.to_bits() == 0x3fb65b2e && d.to_bits() == 0x3f6278eb
+            assert st.0.to_bits() == 0x400b5f6f && st.1 == 1.0
+        } else {
+            for i in 0..6 { assert out[i] == [14u16, 17, 18, 9, 20, 12][i] }
+            assert j.to_bits() == 0x4333087b && d.to_bits() == 0x432f57d7
+            assert st.0.to_bits() == 0x45674d48 && st.1.to_bits() == 0x4611bc22
+        }
+    }
+}

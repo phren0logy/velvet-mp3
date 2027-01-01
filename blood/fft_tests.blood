@@ -1,0 +1,40 @@
+namespace velvet
+
+test "the transform matches the direct sum" {
+    for n in [256u64, 512, 1024, 2048] {
+        let buf = Vec.filled(4 * n + FFT_GAP, 0.0f32)
+        for i in 0..n {
+            buf[i] = ((i * i * 7 + 3) % 31).to_f32() - 15.0
+            buf[n + i] = ((i * 5 + 1) % 17).to_f32() - 8.0
+        }
+        let input = buf.clone()
+        Fft.new(n).run(mut buf)
+        let at = fft_result(n)
+        let k: u64 = 0
+        assert buf.len() > at + n
+        while k < n {
+            let sr = 0.0f64
+            let si = 0.0f64
+            for i in 0..n {
+                let a = -2.0 * FFT_PI * ((i * k) % n).to_f64() / n.to_f64()
+                let c = cos(a)
+                let s = sin(a)
+                sr += input[i].to_f64() * c - input[n + i].to_f64() * s
+                si += input[i].to_f64() * s + input[n + i].to_f64() * c
+            }
+            assert (sr - buf[at + k].to_f64()).abs() < 2e-2
+            assert (si - buf[at + n + k].to_f64()).abs() < 2e-2
+            k += 1 + n / 128
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fft_run_in_place(f: Fft, mut buf: [f32]) { f.run(mut buf) }
+
+test "the transform does not allocate" {
+    let f = Fft.new(512)
+    let buf = [1.0f32; 2176]
+    fft_run_in_place(f, mut buf)
+    assert buf[0] == 512.0 && buf[1] == 0.0
+}

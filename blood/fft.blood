@@ -1,0 +1,382 @@
+namespace velvet
+
+// Complex FFT: Stockham's self-sorting form, radix 4 with a last pass of
+// radix 2 if needed. Every butterfly does the arithmetic of src/fft.rs in
+// the same order, without fused operations. Only the memory layout differs:
+// the first two passes run together, which saves one transposition.
+
+priv const FFT_PI: f64 = 3.141592653589793
+
+priv struct Fft {
+    n: u64
+    // Twiddles of the first two passes, by groups of eight butterflies of
+    // the second: 4 x [6][8] of the first pass, then [6][8] of the second.
+    head: Vec<f32>
+    // (w, w^2, w^3) of every butterfly of the later passes.
+    tail: Vec<f32>
+}
+
+// Four complex values in eight lanes.
+@derive(Copy)
+priv struct Quad8 {
+    r0: simd<f32, 8>
+    r1: simd<f32, 8>
+    r2: simd<f32, 8>
+    r3: simd<f32, 8>
+    i0: simd<f32, 8>
+    i1: simd<f32, 8>
+    i2: simd<f32, 8>
+    i3: simd<f32, 8>
+}
+
+@derive(Copy)
+priv struct Twiddle8 {
+    c1: simd<f32, 8>
+    s1: simd<f32, 8>
+    c2: simd<f32, 8>
+    s2: simd<f32, 8>
+    c3: simd<f32, 8>
+    s3: simd<f32, 8>
+}
+
+@derive(Copy)
+priv struct Octet8 {
+    a: simd<f32, 8>
+    b: simd<f32, 8>
+    c: simd<f32, 8>
+    d: simd<f32, 8>
+    e: simd<f32, 8>
+    f: simd<f32, 8>
+    g: simd<f32, 8>
+    h: simd<f32, 8>
+}
+
+priv fn fft_twiddles(len: u64, p: u64) -> [f32; 6] {
+    let out = [0.0f32; 6]
+    for k in 0..3 {
+        let a = -2.0 * FFT_PI * ((k + 1) * p).to_f64() / len.to_f64()
+        out[2 * k] = cos(a).to_f32()
+        out[2 * k + 1] = sin(a).to_f32()
+    }
+    out
+}
+
+pub fn Fft.new(n: u64) -> Fft {
+    assert n == 2048 || n == 1024 || n == 512 || n == 256
+    let head: Vec<f32> = []
+    for at in 0..n / 128 {
+        for part in 0..5 {
+            let len = if part < 4 { n } else { n / 4 }
+            let from = if part < 4 { 8 * at + part * (n / 16) } else { 8 * at }
+            let group = [0.0f32; 48]
+            for lane in 0..8 {
+                let w = fft_twiddles(len, from + lane)
+                for t in 0..6 { group[8 * t + lane] = w[t] }
+            }
+            for x in group { head.push(x) }
+        }
+    }
+    let tail: Vec<f32> = []
+    let len = n / 16
+    while len >= 4 {
+        for p in 0..len / 4 {
+            for x in fft_twiddles(len, p) { tail.push(x) }
+        }
+        len /= 4
+    }
+    Fft { n, head, tail }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fft_load_twiddles(w: [f32], at: u64) -> Twiddle8 {
+    Twiddle8 {
+        c1: std.simd.f32x8.load_slice(w, at)
+        s1: std.simd.f32x8.load_slice(w, at + 8)
+        c2: std.simd.f32x8.load_slice(w, at + 16)
+        s2: std.simd.f32x8.load_slice(w, at + 24)
+        c3: std.simd.f32x8.load_slice(w, at + 32)
+        s3: std.simd.f32x8.load_slice(w, at + 40)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fft_load(buf: [f32], re: u64, im: u64, step: u64) -> Quad8 {
+    Quad8 {
+        r0: std.simd.f32x8.load_slice(buf, re)
+        r1: std.simd.f32x8.load_slice(buf, re + step)
+        r2: std.simd.f32x8.load_slice(buf, re + 2 * step)
+        r3: std.simd.f32x8.load_slice(buf, re + 3 * step)
+        i0: std.simd.f32x8.load_slice(buf, im)
+        i1: std.simd.f32x8.load_slice(buf, im + step)
+        i2: std.simd.f32x8.load_slice(buf, im + 2 * step)
+        i3: std.simd.f32x8.load_slice(buf, im + 3 * step)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fft_store(q: Quad8, mut buf: [f32], re: u64, im: u64, step: u64) {
+    std.simd.f32x8.store_slice(q.r0, mut buf, re)
+    std.simd.f32x8.store_slice(q.r1, mut buf, re + step)
+    std.simd.f32x8.store_slice(q.r2, mut buf, re + 2 * step)
+    std.simd.f32x8.store_slice(q.r3, mut buf, re + 3 * step)
+    std.simd.f32x8.store_slice(q.i0, mut buf, im)
+    std.simd.f32x8.store_slice(q.i1, mut buf, im + step)
+    std.simd.f32x8.store_slice(q.i2, mut buf, im + 2 * step)
+    std.simd.f32x8.store_slice(q.i3, mut buf, im + 3 * step)
+}
+
+// The butterfly alone, for twiddles of one.
+@inline(always)
+priv fn fft_plain(x: Quad8) -> Quad8 {
+    let ar = x.r0 + x.r2
+    let ai = x.i0 + x.i2
+    let br = x.r0 - x.r2
+    let bi = x.i0 - x.i2
+    let cr = x.r1 + x.r3
+    let ci = x.i1 + x.i3
+    let dr = x.r1 - x.r3
+    let di = x.i1 - x.i3
+    Quad8 {
+        r0: ar + cr
+        r1: br + di
+        r2: ar - cr
+        r3: br - di
+        i0: ai + ci
+        i1: bi - dr
+        i2: ai - ci
+        i3: bi + dr
+    }
+}
+
+// Products and sums are rounded separately: two steps, never fused.
+@inline(always)
+priv fn fft_turn(x: Quad8, w: Twiddle8) -> Quad8 {
+    let y = fft_plain(x)
+    Quad8 {
+        r0: y.r0
+        r1: y.r1 * w.c1 - y.i1 * w.s1
+        r2: y.r2 * w.c2 - y.i2 * w.s2
+        r3: y.r3 * w.c3 - y.i3 * w.s3
+        i0: y.i0
+        i1: y.r1 * w.s1 + y.i1 * w.c1
+        i2: y.r2 * w.s2 + y.i2 * w.c2
+        i3: y.r3 * w.s3 + y.i3 * w.c3
+    }
+}
+
+@inline(always)
+priv fn lanes_zip_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(4), b.lane(4), a.lane(5), b.lane(5)])
+}
+
+@inline(always)
+priv fn lanes_zip_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3), a.lane(6), b.lane(6), a.lane(7), b.lane(7)])
+}
+
+@inline(always)
+priv fn lanes_pair_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(4), a.lane(5), b.lane(4), b.lane(5)])
+}
+
+@inline(always)
+priv fn lanes_pair_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(6), a.lane(7), b.lane(6), b.lane(7)])
+}
+
+@inline(always)
+priv fn lanes_half_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)])
+}
+
+@inline(always)
+priv fn lanes_half_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)])
+}
+
+@inline(always)
+priv fn lanes_transpose(x: Octet8) -> Octet8 {
+    let a0 = lanes_zip_lo(x.a, x.b)
+    let a1 = lanes_zip_hi(x.a, x.b)
+    let a2 = lanes_zip_lo(x.c, x.d)
+    let a3 = lanes_zip_hi(x.c, x.d)
+    let a4 = lanes_zip_lo(x.e, x.f)
+    let a5 = lanes_zip_hi(x.e, x.f)
+    let a6 = lanes_zip_lo(x.g, x.h)
+    let a7 = lanes_zip_hi(x.g, x.h)
+    let b0 = lanes_pair_lo(a0, a2)
+    let b1 = lanes_pair_hi(a0, a2)
+    let b2 = lanes_pair_lo(a1, a3)
+    let b3 = lanes_pair_hi(a1, a3)
+    let b4 = lanes_pair_lo(a4, a6)
+    let b5 = lanes_pair_hi(a4, a6)
+    let b6 = lanes_pair_lo(a5, a7)
+    let b7 = lanes_pair_hi(a5, a7)
+    Octet8 {
+        a: lanes_half_lo(b0, b4)
+        b: lanes_half_lo(b1, b5)
+        c: lanes_half_lo(b2, b6)
+        d: lanes_half_lo(b3, b7)
+        e: lanes_half_hi(b0, b4)
+        f: lanes_half_hi(b1, b5)
+        g: lanes_half_hi(b2, b6)
+        h: lanes_half_hi(b3, b7)
+    }
+}
+
+// Row `lane` of the 16 x 8 block goes to `to + 16 * lane`; `half`: 0 or 8.
+@inline(always) @overflow(wrap)
+priv fn fft_scatter(x: Octet8, mut buf: [f32], to: u64) {
+    let y = lanes_transpose(x)
+    std.simd.f32x8.store_slice(y.a, mut buf, to)
+    std.simd.f32x8.store_slice(y.b, mut buf, to + 16)
+    std.simd.f32x8.store_slice(y.c, mut buf, to + 32)
+    std.simd.f32x8.store_slice(y.d, mut buf, to + 48)
+    std.simd.f32x8.store_slice(y.e, mut buf, to + 64)
+    std.simd.f32x8.store_slice(y.f, mut buf, to + 80)
+    std.simd.f32x8.store_slice(y.g, mut buf, to + 96)
+    std.simd.f32x8.store_slice(y.h, mut buf, to + 112)
+}
+
+// The functions below are inlined with constant sizes, and get slices of
+// constant length. That way no bounds check is left in the loops, and every
+// address is a constant offset from the loop counter.
+
+// Keeps the source and the target of a pass from being a multiple of 4096
+// bytes apart, where loads would wait for unrelated stores.
+priv const FFT_GAP: u64 = 128
+
+// The passes with strides 1 and 4, from the first half of `buf` to the second.
+@inline(always) @overflow(wrap)
+priv fn fft_head(n: u64, w: [f32], mut buf: [f32]) {
+    let part = n / 16
+    let quarter = n / 4
+    let p: u64 = 0
+    while p < part {
+        let t = p * 30
+        // Lane p of `xK` is what the first pass leaves at 4 * (p + K * part) + 0..3.
+        let x0 = fft_turn(fft_load(buf, p, n + p, quarter), fft_load_twiddles(w, t))
+        let x1 = fft_turn(fft_load(buf, p + part, n + p + part, quarter), fft_load_twiddles(w, t + 48))
+        let x2 = fft_turn(fft_load(buf, p + 2 * part, n + p + 2 * part, quarter), fft_load_twiddles(w, t + 96))
+        let x3 = fft_turn(fft_load(buf, p + 3 * part, n + p + 3 * part, quarter), fft_load_twiddles(w, t + 144))
+        let v = fft_load_twiddles(w, t + 192)
+        let y0 = fft_turn(Quad8 { r0: x0.r0, r1: x1.r0, r2: x2.r0, r3: x3.r0, i0: x0.i0, i1: x1.i0, i2: x2.i0, i3: x3.i0 }, v)
+        let y1 = fft_turn(Quad8 { r0: x0.r1, r1: x1.r1, r2: x2.r1, r3: x3.r1, i0: x0.i1, i1: x1.i1, i2: x2.i1, i3: x3.i1 }, v)
+        let y2 = fft_turn(Quad8 { r0: x0.r2, r1: x1.r2, r2: x2.r2, r3: x3.r2, i0: x0.i2, i1: x1.i2, i2: x2.i2, i3: x3.i2 }, v)
+        let y3 = fft_turn(Quad8 { r0: x0.r3, r1: x1.r3, r2: x2.r3, r3: x3.r3, i0: x0.i3, i1: x1.i3, i2: x2.i3, i3: x3.i3 }, v)
+        let re = 2 * n + FFT_GAP + 16 * p
+        let im = re + n
+        fft_scatter(Octet8 { a: y0.r0, b: y1.r0, c: y2.r0, d: y3.r0, e: y0.r1, f: y1.r1, g: y2.r1, h: y3.r1 }, mut buf, re)
+        fft_scatter(Octet8 { a: y0.r2, b: y1.r2, c: y2.r2, d: y3.r2, e: y0.r3, f: y1.r3, g: y2.r3, h: y3.r3 }, mut buf, re + 8)
+        fft_scatter(Octet8 { a: y0.i0, b: y1.i0, c: y2.i0, d: y3.i0, e: y0.i1, f: y1.i1, g: y2.i1, h: y3.i1 }, mut buf, im)
+        fft_scatter(Octet8 { a: y0.i2, b: y1.i2, c: y2.i2, d: y3.i2, e: y0.i3, f: y1.i3, g: y2.i3, h: y3.i3 }, mut buf, im + 8)
+        p += 8
+    }
+}
+
+// One pass of radix 4 with a stride of 16 or more, and its twiddles from `used` on.
+@inline(always) @overflow(wrap)
+priv fn fft_pass(n: u64, w: [f32], used: u64, stride: u64, mut buf: [f32], src: u64, dst: u64) {
+    let quarter = n / 4
+    let k: u64 = 0
+    while k < stride {
+        fft_store(fft_plain(fft_load(buf, src + k, src + n + k, quarter)), mut buf, dst + k, dst + n + k, stride)
+        k += 8
+    }
+    let p: u64 = 1
+    while p < quarter / stride {
+        let at = used + 6 * p
+        let v = Twiddle8 {
+            c1: std.simd.f32x8.splat(w[at])
+            s1: std.simd.f32x8.splat(w[at + 1])
+            c2: std.simd.f32x8.splat(w[at + 2])
+            s2: std.simd.f32x8.splat(w[at + 3])
+            c3: std.simd.f32x8.splat(w[at + 4])
+            s3: std.simd.f32x8.splat(w[at + 5])
+        }
+        let from = src + p * stride
+        let to = dst + 4 * p * stride
+        k = 0
+        while k < stride {
+            fft_store(fft_turn(fft_load(buf, from + k, from + n + k, quarter), v), mut buf, to + k, to + n + k, stride)
+            k += 8
+        }
+        p += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fft_halves(n: u64, mut buf: [f32], src: u64, dst: u64) {
+    let half = n / 2
+    let k: u64 = 0
+    while k < half {
+        let a = std.simd.f32x8.load_slice(buf, src + k)
+        let b = std.simd.f32x8.load_slice(buf, src + half + k)
+        let c = std.simd.f32x8.load_slice(buf, src + n + k)
+        let d = std.simd.f32x8.load_slice(buf, src + n + half + k)
+        std.simd.f32x8.store_slice(a + b, mut buf, dst + k)
+        std.simd.f32x8.store_slice(a - b, mut buf, dst + half + k)
+        std.simd.f32x8.store_slice(c + d, mut buf, dst + n + k)
+        std.simd.f32x8.store_slice(c - d, mut buf, dst + n + half + k)
+        k += 8
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn fft_2048(f: Fft, mut buf: [f32]) {
+    let high = 2 * 2048 + FFT_GAP
+    fft_head(2048, f.head[0..3840], mut buf[0..8320])
+    let w = f.tail[0..252]
+    fft_pass(2048, w, 0, 16, mut buf[0..8320], high, 0)
+    fft_pass(2048, w, 192, 64, mut buf[0..8320], 0, high)
+    fft_pass(2048, w, 240, 256, mut buf[0..8320], high, 0)
+    fft_halves(2048, mut buf[0..8320], 0, high)
+}
+
+@inline(never) @overflow(wrap)
+priv fn fft_1024(f: Fft, mut buf: [f32]) {
+    let high = 2 * 1024 + FFT_GAP
+    fft_head(1024, f.head[0..1920], mut buf[0..4224])
+    let w = f.tail[0..126]
+    fft_pass(1024, w, 0, 16, mut buf[0..4224], high, 0)
+    fft_pass(1024, w, 96, 64, mut buf[0..4224], 0, high)
+    fft_pass(1024, w, 120, 256, mut buf[0..4224], high, 0)
+}
+
+@inline(never) @overflow(wrap)
+priv fn fft_512(f: Fft, mut buf: [f32]) {
+    let high = 2 * 512 + FFT_GAP
+    fft_head(512, f.head[0..960], mut buf[0..2176])
+    let w = f.tail[0..60]
+    fft_pass(512, w, 0, 16, mut buf[0..2176], high, 0)
+    fft_pass(512, w, 48, 64, mut buf[0..2176], 0, high)
+    fft_halves(512, mut buf[0..2176], high, 0)
+}
+
+@inline(never) @overflow(wrap)
+priv fn fft_256(f: Fft, mut buf: [f32]) {
+    let high = 2 * 256 + FFT_GAP
+    fft_head(256, f.head[0..480], mut buf[0..1152])
+    let w = f.tail[0..30]
+    fft_pass(256, w, 0, 16, mut buf[0..1152], high, 0)
+    fft_pass(256, w, 24, 64, mut buf[0..1152], 0, high)
+}
+
+// Where the real parts of the result of `Fft.run` start.
+@inline(always) @overflow(wrap)
+priv fn fft_result(n: u64) -> u64 { if n == 2048 || n == 256 { 2 * n + FFT_GAP } else { 0 } }
+
+// Transforms `buf[0..n]` (real parts) and `buf[n..2n]` (imaginary parts).
+// The result starts at `fft_result(n)`, with the imaginary parts n values
+// after the real ones. `buf` has 4n + FFT_GAP values, all of them overwritten.
+pub fn Fft.run(f: Fft, mut buf: [f32]) {
+    if f.n == 2048 {
+        fft_2048(f, mut buf)
+    } else if f.n == 1024 {
+        fft_1024(f, mut buf)
+    } else if f.n == 512 {
+        fft_512(f, mut buf)
+    } else {
+        fft_256(f, mut buf)
+    }
+}

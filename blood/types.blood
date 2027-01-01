@@ -1,0 +1,124 @@
+namespace velvet
+
+priv const KBPS: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+pub const DELAY: u64 = 1633
+priv const MAX_VALUE: u16 = 8206
+priv const UNITY: i32 = 210
+priv const STEPS: u64 = 64
+priv const POWERS: u64 = 16384
+priv const MAX_BITS: u64 = 4095
+
+@derive(Copy, Eq)
+priv enum Block { Long, Start, Short, Stop }
+
+@derive(Copy)
+pub enum Mode { Cbr(u32), Abr(u32), Vbr(f32) }
+
+@derive(Copy)
+pub struct Settings {
+    pub mode: Mode = .Vbr(2.0)
+    pub threads: u64 = 0
+    pub live: bool = false
+    pub output_rate: Option<u32> = .None
+}
+
+@derive(Copy)
+priv struct Choice {
+    gain: u8 = 0
+    scale: u8 = 0
+    preflag: bool = false
+    compress: u8 = 0
+    subblock: [u8; 3] = [0; 3]
+    sf: [u8; 39] = [0; 39]
+    coding: Coding = Coding {}
+    bits: u64 = 0
+    distortion: f32 = 0.0
+    ix: [u16; 576] = [0; 576]
+}
+
+@derive(Copy)
+priv struct Layout {
+    block: Block
+    nbands: u64
+    edges: [u64; 40]
+    band_scale: [f32; 39]
+    band_power: [f32; 39]
+    band_loss_tilt: [f32; 39]
+    band_lift: [bool; 39]
+}
+
+pub fn Layout.long_edges(l: Layout) -> [u64] {
+    if l.block == .Long { l.edges[0..23] } else { l.edges[0..0] }
+}
+
+priv struct Tables {
+    shape: Shape
+    base: f32
+    packed: Packed
+    step: [f32; 512]
+    inverse: [f32; 512]
+}
+
+@derive(Copy)
+priv struct Weight {
+    noise: f32 = 0.0
+    energy: f32 = 0.0
+    loss: f32 = 0.0
+    scale: f32 = 0.0
+    matter: f32 = 0.0
+    power: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Curve {
+    zero: i32 = -200
+    best_e: i32 = std.i32.MIN
+    best_price: f32 = 0.0
+    first: u64 = 63
+    d: [f32; 64] = [0.0; 64]
+    r: [f32; 64] = [0.0; 64]
+    width: f32 = 0.0
+}
+
+priv struct Granule {
+    silent_cost: Option<f32> = .None
+    layout: Layout
+    neg: [u8; 576] = [0; 576]
+    abs_x: [f32; 576] = [0.0; 576]
+    root: [f32; 576] = [0.0; 576]
+    energy: [f32; 39] = [0.0; 39]
+    peak_x: [f32; 39] = [0.0; 39]
+    peak_root: [f32; 39] = [0.0; 39]
+    airy: [bool; 39] = [false; 39]
+    weight: [Weight; 39] = [Weight {}; 39]
+    curves: Vec<Curve> = []
+}
+
+@inline(always)
+priv fn distortion(w: Weight, noise: f32, energy: f32) -> f32 {
+    let lost = if w.energy == 0.0 { 0.0f32 } else { (1.0f32 - energy * w.energy).max(0.0) }
+    let n = noise * w.noise
+    let error = if w.power == 1.0 { n } else { fast_exp2(w.power * fast_log2(n)) }
+    w.scale * (w.matter * error + w.loss * (lost * lost))
+}
+
+@inline(always)
+priv fn exponent_sf(g: Granule, c: Choice, sf: [u8; 39], b: u64) -> i32 {
+    let shift = 2i32 << c.scale.to_i32()
+    let base = c.gain.to_i32() - UNITY
+    if g.layout.block == .Short {
+        base - 8 * c.subblock[b % 3].to_i32() - shift * sf[b].to_i32()
+    } else {
+        base - shift * (sf[b].to_i32() + if c.preflag { PRETAB[b].to_i32() } else { 0 })
+    }
+}
+
+@inline(always)
+priv fn exponent(g: Granule, c: Choice, b: u64) -> i32 { exponent_sf(g, c, c.sf, b) }
+
+priv fn scalefactor_bits(g: Granule, c: Choice) -> u64 {
+    let s = SLEN[c.compress.to_u64()]
+    let a = s[0].to_u64()
+    let b = s[1].to_u64()
+    if g.layout.block == .Short { 18 * (a + b) } else { 11 * a + 10 * b }
+}

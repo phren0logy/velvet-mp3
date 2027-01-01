@@ -1,0 +1,185 @@
+namespace velvet
+
+pub const INPUT_RATES: [u32; 14] = [
+     8000, 11025, 12000, 16000, 22050, 24000, 32000,
+    44100, 48000, 64000, 88200, 96000, 176400, 192000,
+]
+
+// Modified Bessel function I0 on [0, 9.6]. Once a term cannot
+// change the sum the remaining terms are smaller still.
+priv fn kaiser_i0(x: f64) -> f64 {
+    let sum = 1.0f64
+    let term = 1.0f64
+    for k in 1..60 {
+        term *= x * x / (4 * k * k).to_f64()
+        let next = sum + term
+        if next == sum { break }
+        sum = next
+    }
+    sum
+}
+
+// Store the polyphase filters in output order. In one period of up
+// outputs each phase occurs exactly once, then the input advances by down.
+priv fn sinc_phases(up: u64, down: u64, low: f64, half: u64) -> Vec<f32> {
+    let n = 2 * half
+    let filter = Vec.with_capacity<f32>(n * up)
+    let taps = Vec.filled(n, 0.0f64)
+    let cutoff = 2.0 * std.f64.PI * 0.490 * low
+    for i in 0..up {
+        let phase = (i * down % up).to_f64() / up.to_f64()
+        let sum = 0.0f64
+        for j in 0..n {
+            let d = (j.to_f64() + 1.0 - half.to_f64()) - phase
+            let x = d / half.to_f64()
+            let a = cutoff * d
+            let sinc = if a.abs() < 1e-9 { 1.0 } else { sin(a) / a }
+            let tap = sinc * kaiser_i0(9.6 * (1.0 - x * x).max(0.0).sqrt())
+            taps[j] = tap
+            sum += tap
+        }
+        for tap in taps { filter.push((tap / sum).to_f32()) }
+    }
+    filter
+}
+
+// Eight independent accumulators per output, added in lane order.
+// The four outputs share a phase, so one filter load serves all four.
+@inline @overflow(wrap)
+priv fn filter_phase(x: [f32], taps: [f32], up: u64, down: u64, mut dst: [f32]) {
+    let n = taps.len()
+    let i: u64 = 0
+    let offset: u64 = 0
+    let zero = std.simd.f32x8.splat(0.0)
+    while i + 3 * up < dst.len() {
+        let a = zero
+        let b = zero
+        let c = zero
+        let d = zero
+        let j: u64 = 0
+        while j < n {
+            let t = std.simd.f32x8.load_slice(taps, j)
+            let k = offset + j
+            a += std.simd.f32x8.load_slice(x, k) * t
+            b += std.simd.f32x8.load_slice(x, k + down) * t
+            c += std.simd.f32x8.load_slice(x, k + 2 * down) * t
+            d += std.simd.f32x8.load_slice(x, k + 3 * down) * t
+            j += 8
+        }
+        dst[i] = a.reduce_add()
+        dst[i + up] = b.reduce_add()
+        dst[i + 2 * up] = c.reduce_add()
+        dst[i + 3 * up] = d.reduce_add()
+        i += 4 * up
+        offset += 4 * down
+    }
+    while i < dst.len() {
+        let a = zero
+        let j: u64 = 0
+        while j < n {
+            a += std.simd.f32x8.load_slice(x, offset + j) * std.simd.f32x8.load_slice(taps, j)
+            j += 8
+        }
+        dst[i] = a.reduce_add()
+        i += up
+        offset += down
+    }
+}
+
+// Each tile begins at a whole phase period. Only two filter half-widths
+// overlap the next tile, so the cursor never depends on stream duration.
+priv struct Resampler {
+    up: u64
+    down: u64
+    half: u64
+    filter: Vec<f32>
+    tile: Vec<Vec<f32>>
+    limit: u64
+    filled: u64
+    sent: u64
+}
+
+pub fn Resampler.new(input_rate: u32, output_rate: u32, channels: u64) -> Resampler {
+    let a = input_rate.to_u64()
+    let b = output_rate.to_u64()
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    let up = output_rate.to_u64() / a
+    let down = input_rate.to_u64() / a
+    let low = std.num.min(input_rate, output_rate).to_f64() / input_rate.to_f64()
+    // 168 periods at the lower rate. Round to eight taps for the SIMD loop.
+    let half = ((84.0 / low).ceil().to_u64() + 3) / 4 * 4
+    let n = 2 * half
+    let filter = sinc_phases(up, down, low, half)
+    // A tile covers whole periods, with just enough overlap for the taps.
+    // This keeps input and output hot even when up and down are large.
+    let periods = std.num.max(4, 16384 / std.num.max(up, down)) / 4 * 4
+    let limit = periods * down + n
+    // Reserve silence at the end for the last half-filter.
+    let tile = Vec.filled(channels, Vec.filled(limit + half, 0.0f32))
+    Resampler { up, down, half, filter, tile, limit, filled: half, sent: 0 }
+}
+
+priv fn append_filtered(x: [f32], filter: [f32], up: u64, down: u64, n: u64, sent: u64, until: u64, mut dst: Vec<f32>) {
+    let start = dst.len()
+    dst.reserve(until - sent)
+    for _ in sent..until { dst.push(0.0) }
+    let end = dst.len()
+    for p in 0..std.num.min(up, until - sent) {
+        let k = sent + p
+        let src = k * down / up + 1
+        let taps = (k % up) * n
+        filter_phase(x[src..x.len()], filter[taps..taps + n], up, down, mut dst[start + p..end])
+    }
+}
+
+@inline(always)
+priv fn clean_sample(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+// Append exactly the samples with both halves of the filter available.
+// Finalization may supply no more PCM and just flush the last half.
+pub fn Resampler.feed(mut r: Resampler, left: [f32], right: [f32], stride: u64, start: u64, end: u64, last: bool, mut out: [Vec<f32>]) {
+    let pos = start
+    let n = 2 * r.half
+    loop {
+        let take = std.num.min(end - pos, r.limit - r.filled)
+        let filled = r.filled + take
+        let flush = last && pos + take == end
+        let have = if flush { filled + r.half } else { filled }
+        let until = (have.saturating_sub(n) * r.up + r.down - 1) / r.down
+        for ch in 0..r.tile.len() {
+            let src = if ch == 0 { left } else { right }
+            for j in 0..take {
+                r.tile[ch][r.filled + j] = clean_sample(src[(pos + j) * stride])
+            }
+            if flush { std.slice.fill(mut r.tile[ch][filled..have], 0.0) }
+            if until > r.sent {
+                append_filtered(r.tile[ch], r.filter, r.up, r.down, n, r.sent, until, mut out[ch])
+            }
+            if filled == r.limit && !flush {
+                r.tile[ch].copy_within(0, filled - n, n)
+            }
+        }
+        if filled == r.limit && !flush {
+            r.filled = n
+            r.sent = 0
+        } else {
+            r.filled = filled
+            r.sent = until
+        }
+        pos += take
+        if pos == end { break }
+    }
+}
+
+priv fn resample(pcm: [Vec<f32>], input_rate: u32, output_rate: u32) -> Vec<Vec<f32>> {
+    let r = Resampler.new(input_rate, output_rate, pcm.len())
+    let out = Vec.filled(pcm.len(), Vec.new<f32>())
+    r.feed(pcm[0], pcm[pcm.len() - 1], 1, 0, pcm[0].len(), true, mut out)
+    out
+}

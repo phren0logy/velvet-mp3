@@ -1,0 +1,71 @@
+namespace velvet
+
+test "eight lanes give the results of the scalar functions" {
+    let bits: u32 = 1
+    for _ in 0..4000 {
+        let logs = [0.0f32; 8]
+        let powers = [0.0f32; 8]
+        for i in 0..8 {
+            bits = bits.wrapping_mul(1664525).wrapping_add(1013904223)
+            // any positive number but infinities and NaNs, and exponents between -140 and 140
+            logs[i] = std.f32.from_bits((bits & 0x7fffffff) % 0x7f800000)
+            powers[i] = ((bits >> 8).to_f32() - 8388608.0) / 59918.6
+        }
+        let a = std.simd.f32x8.to_array(fast_log2_x8(std.simd.f32x8.from_array(logs)))
+        let b = std.simd.f32x8.to_array(fast_exp2_x8(std.simd.f32x8.from_array(powers)))
+        for i in 0..8 {
+            assert a[i].to_bits() == fast_log2(logs[i]).to_bits()
+            assert b[i].to_bits() == fast_exp2(powers[i]).to_bits()
+        }
+    }
+    // integers, halves and the limits of the range
+    for k in 0..1040 {
+        let x = (k.to_f32() - 520.0) * 0.25
+        assert fast_exp2_x8(x8(x)).lane(3).to_bits() == fast_exp2(x).to_bits()
+    }
+    assert fast_exp2_x8(x8(std.f32.NAN)).lane(0).to_bits() == fast_exp2(std.f32.NAN).to_bits()
+    assert fast_log2_x8(x8(std.f32.NAN)).lane(0).to_bits() == fast_log2(std.f32.NAN).to_bits()
+}
+
+test "sums run in eight lanes, then over them, then over the rest" {
+    let x: Vec<f32> = []
+    for i in 0..400 { x.push(((i * i * 31 + 7) % 1009).to_f32() * 0.37) }
+    for n in [0u64, 1, 5, 7, 8, 9, 15, 16, 31, 40, 63] {
+        let lanes = [0.0f32; 8]
+        let rest = 0.0f32
+        let whole = if n < 8 { 0 } else { n - n % 8 }
+        for i in 0..whole { lanes[i % 8] += x[3 + i] }
+        for i in whole..n { rest += x[3 + i] }
+        let sum = lanes[0]
+        for i in 1..8 { sum += lanes[i] }
+        assert sum_bins(x, 3, 3 + n).to_bits() == (if n < 8 { rest } else { sum + rest }).to_bits()
+        // the same bins in each channel
+        let wide = psy_repeat(x[0..80], 4, 0.0)
+        let four = sum_bins_x4(wide, 3, 3 + n)
+        for c in 0..4 { assert four.lane(c).to_bits() == sum_bins(x, 3, 3 + n).to_bits() }
+    }
+}
+
+test "a mono spectrum matches that of two equal channels" {
+    let p = Params {}
+    let one = Analyzer.new(2048, LONG_WINDOW, 0.33, 44100.0, SFB_LONG[0], 576, p, 1)
+    let two = Analyzer.new(2048, LONG_WINDOW, 0.33, 44100.0, SFB_LONG[0], 576, p, 4)
+    let s: u32 = 12345
+    let x: Vec<f32> = []
+    for _ in 0..2048 {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+        x.push((s >> 16).to_f32() / 32768.0 - 1.0)
+    }
+    let a = LongWork {}
+    let b = LongWork {}
+    let weight = Vec.filled(1025, 1.0f32)
+    let loud = one.power_long(x, x[0..0], 1024, weight, mut a.buf)
+    assert (loud / two.power_long(x, x, 1024, weight, mut b.buf) - 1.0).abs() < 1e-4
+    let mono = one.spectrum(a.buf)
+    let stereo = two.spectrum(b.buf)
+    for k in 0..1025 {
+        assert (mono[k] - stereo[4 * k]).abs() / stereo[4 * k].max(1.0) < 1e-4
+        // equal channels have no side
+        assert stereo[4 * k + 3] < 1e-3 * stereo[4 * k + 2] + 1e-3
+    }
+}

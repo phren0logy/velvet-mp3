@@ -1,0 +1,620 @@
+namespace velvet
+
+// Quantize four lines at a time, keeping separate even and odd sums. Band
+// edges are even, so the only possible tail is a single pair.
+@overflow(wrap)
+priv fn finish_band(t: Tables, root: [f32], ax: [f32], mut ix: [u16],
+                    inv: f32, step: f32, maximum: u32) -> (f32, f32) {
+    let n = ix.len()
+    let rs = root[0..n]
+    let xs = ax[0..n]
+    let up = t.shape.up
+    let iv = std.simd.f32x4.splat(inv)
+    let bias = std.simd.f32x4.splat(up)
+    let scale = std.simd.f32x4.splat(step)
+    let n0: f32 = 0.0
+    let n1: f32 = 0.0
+    let l0: f32 = 0.0
+    let l1: f32 = 0.0
+    let i: u64 = 0
+    if maximum == 1 {
+        let one4 = std.simd.f32x4.splat(1.0)
+        let zero4 = std.simd.f32x4.splat(0.0)
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(rs, i) * iv + bias
+            let mask = v >= one4
+            let bits = mask.bitmask()
+            ix[i] = (bits & 1).to_u16()
+            ix[i + 1] = ((bits >> 1) & 1).to_u16()
+            ix[i + 2] = ((bits >> 2) & 1).to_u16()
+            ix[i + 3] = (bits >> 3).to_u16()
+            let y = std.simd.f32x4.select(mask, scale, zero4)
+            let err = std.simd.f32x4.load_slice(xs, i) - y
+            let e2 = err * err
+            let y2 = y * y
+            n0 += e2.lane(0); n1 += e2.lane(1); n0 += e2.lane(2); n1 += e2.lane(3)
+            l0 += y2.lane(0); l1 += y2.lane(1); l0 += y2.lane(2); l1 += y2.lane(3)
+            i += 4
+        }
+    } else if maximum <= 15 {
+        let magic4 = x4(8388608.0)
+        let mask4 = std.simd.u32x4.splat(15)
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(rs, i) * iv + bias
+            let whole = std.simd.f32x4.from_array([
+                v.lane(0).floor(), v.lane(1).floor(), v.lane(2).floor(), v.lane(3).floor()
+            ])
+            let q = (whole + magic4).to_bits() & mask4
+            let q0 = q.lane(0).to_u64() & 15
+            let q1 = q.lane(1).to_u64() & 15
+            let q2 = q.lane(2).to_u64() & 15
+            let q3 = q.lane(3).to_u64() & 15
+            ix[i] = q0.to_u16(); ix[i + 1] = q1.to_u16(); ix[i + 2] = q2.to_u16(); ix[i + 3] = q3.to_u16()
+            let y = std.simd.f32x4.from_array([
+                POW43_SMALL[q0], POW43_SMALL[q1], POW43_SMALL[q2], POW43_SMALL[q3]
+            ]) * scale
+            let err = std.simd.f32x4.load_slice(xs, i) - y
+            let e2 = err * err
+            let y2 = y * y
+            n0 += e2.lane(0); n1 += e2.lane(1); n0 += e2.lane(2); n1 += e2.lane(3)
+            l0 += y2.lane(0); l1 += y2.lane(1); l0 += y2.lane(2); l1 += y2.lane(3)
+            i += 4
+        }
+    } else if maximum <= MAX_VALUE.to_u32() {
+        let magic4 = x4(8388608.0)
+        let mask4 = std.simd.u32x4.splat((POWERS - 1).to_u32())
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(rs, i) * iv + bias
+            let whole = std.simd.f32x4.from_array([
+                v.lane(0).floor(), v.lane(1).floor(), v.lane(2).floor(), v.lane(3).floor()
+            ])
+            let q = (whole + magic4).to_bits() & mask4
+            let q0 = q.lane(0).to_u64() & (POWERS - 1)
+            let q1 = q.lane(1).to_u64() & (POWERS - 1)
+            let q2 = q.lane(2).to_u64() & (POWERS - 1)
+            let q3 = q.lane(3).to_u64() & (POWERS - 1)
+            ix[i] = q0.to_u16(); ix[i + 1] = q1.to_u16(); ix[i + 2] = q2.to_u16(); ix[i + 3] = q3.to_u16()
+            let y = std.simd.f32x4.from_array([
+                POW43_TABLE[q0], POW43_TABLE[q1], POW43_TABLE[q2], POW43_TABLE[q3]
+            ]) * scale
+            let err = std.simd.f32x4.load_slice(xs, i) - y
+            let e2 = err * err
+            let y2 = y * y
+            n0 += e2.lane(0); n1 += e2.lane(1); n0 += e2.lane(2); n1 += e2.lane(3)
+            l0 += y2.lane(0); l1 += y2.lane(1); l0 += y2.lane(2); l1 += y2.lane(3)
+            i += 4
+        }
+    } else {
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(rs, i) * iv + bias
+            let q = std.simd.u32x4.min(v.to_u32(), std.simd.u32x4.splat(MAX_VALUE.to_u32()))
+            let q0 = q.lane(0).to_u16(); let q1 = q.lane(1).to_u16()
+            let q2 = q.lane(2).to_u16(); let q3 = q.lane(3).to_u16()
+            ix[i] = q0; ix[i + 1] = q1; ix[i + 2] = q2; ix[i + 3] = q3
+            let y = std.simd.f32x4.from_array([
+                POW43_TABLE[q0.to_u64() & (POWERS - 1)],
+                POW43_TABLE[q1.to_u64() & (POWERS - 1)],
+                POW43_TABLE[q2.to_u64() & (POWERS - 1)],
+                POW43_TABLE[q3.to_u64() & (POWERS - 1)],
+            ]) * scale
+            let err = std.simd.f32x4.load_slice(xs, i) - y
+            let e2 = err * err
+            let y2 = y * y
+            n0 += e2.lane(0); n1 += e2.lane(1); n0 += e2.lane(2); n1 += e2.lane(3)
+            l0 += y2.lane(0); l1 += y2.lane(1); l0 += y2.lane(2); l1 += y2.lane(3)
+            i += 4
+        }
+    }
+    if i + 2 <= n {
+        let q0 = std.num.min((rs[i] * inv + up).to_u32(), MAX_VALUE.to_u32()).to_u16()
+        let q1 = std.num.min((rs[i + 1] * inv + up).to_u32(), MAX_VALUE.to_u32()).to_u16()
+        ix[i] = q0
+        ix[i + 1] = q1
+        let y0 = POW43_TABLE[q0.to_u64() & (POWERS - 1)] * step
+        let y1 = POW43_TABLE[q1.to_u64() & (POWERS - 1)] * step
+        let e0 = xs[i] - y0
+        let e1 = xs[i + 1] - y1
+        n0 += e0 * e0
+        n1 += e1 * e1
+        l0 += y0 * y0
+        l1 += y1 * y1
+    }
+    (n0 + n1, l0 + l1)
+}
+
+@overflow(wrap)
+priv fn finish_quant(g: Granule, t: Tables, mut c: Choice, price: f32, full: bool,
+                     mut state: [(f32, f32); 39], mut d_band: [f32; 39]) {
+    let steps = [0.0f32; 39]
+    let maxima = [0u16; 39]
+    let clipped = false
+    for b in 0..g.layout.nbands {
+        let e = exponent(g, c, b)
+        let start = g.layout.edges[b]
+        let end = g.layout.edges[b + 1]
+        if e >= g.curves[b].zero || g.energy[b] == 0.0 {
+            std.slice.fill(mut c.ix[start..end], 0)
+            state[b] = (g.energy[b], 0.0)
+            continue
+        }
+        let idx = std.num.max(e + 256, 0).to_u64()
+        let inv = t.inverse[idx]
+        let step = t.step[idx]
+        steps[b] = step
+        let maximum = (g.peak_root[b] * inv + t.shape.up).to_u32()
+        if maximum > MAX_VALUE { clipped = true }
+        maxima[b] = std.num.min(maximum, MAX_VALUE.to_u32()).to_u16()
+        state[b] = finish_band(t, g.root[start..end], g.abs_x[start..end], mut c.ix[start..end], inv, step, maximum)
+    }
+    if t.shape.lift > 0.0 {
+        lift(g, t, mut c, price, mut state, mut steps, mut maxima)
+    }
+    let coding = plan(t.packed, c.ix, g.layout.long_edges())
+    let d: f32 = 0.0
+    let has_curves = g.curves.len() == g.layout.nbands
+    for b in 0..g.layout.nbands {
+        let (noise, left) = state[b]
+        let db = if left == 0.0 && has_curves && noise == g.energy[b] {
+            g.curves[b].d[STEPS - 1]
+        } else {
+            distortion(g.weight[b], noise, left)
+        }
+        d_band[b] = db
+        d += db
+    }
+    if full && (coding.big_values > 0 || coding.quads > 0) {
+        let state2 = state
+        let undo = [(0u16, 0u16); 64]
+        let overflow: Vec<(u16, u16)> = []
+        let count: u64 = 0
+        let (saved, replan, changed) = trim_fused(g, t, price, coding, steps, maxima,
+            mut state2, mut c.ix, mut undo, mut count, mut overflow)
+        if saved != 0 {
+            let next = coding
+            if replan {
+                next = plan(t.packed, c.ix, g.layout.long_edges())
+            } else {
+                next.bits = (coding.bits.to_i64() - saved).to_u64()
+            }
+            let delta: f32 = 0.0
+            let new_d = d_band
+            let mask = changed
+            while mask != 0 {
+                let b = mask.trailing_zeros()
+                mask &= mask - 1
+                let db = distortion(g.weight[b], state2[b].0, state2[b].1)
+                new_d[b] = db
+                delta += db - d_band[b]
+            }
+            if delta + price * (next.bits.to_f32() - coding.bits.to_f32()) < 0.0 {
+                coding = next
+                d += delta
+                state = state2
+                d_band = new_d
+            } else {
+                // A line may be in the undo log more than once.
+                for j in 0..overflow.len() {
+                    let (i, old) = overflow[overflow.len() - 1 - j]
+                    c.ix[i.to_u64()] = old
+                }
+                for j in 0..count {
+                    let (i, old) = undo[count - 1 - j]
+                    c.ix[i.to_u64()] = old
+                }
+            }
+        }
+    }
+    if full && coding.quads > 0 && t.shape.lift > 0.0 {
+        d += lift_end(g, t, mut c, price, mut coding, mut state, mut d_band)
+    }
+    c.coding = coding
+    c.bits = coding.bits + scalefactor_bits(g, c)
+    // A clipped step is never a candidate, even if trimming made it fit.
+    c.distortion = if clipped || c.bits > MAX_BITS { std.f32.INFINITY } else { d }
+}
+
+// Largest magnitude first, with the lowest line index breaking ties.
+@inline(always)
+priv fn lift_key(x: f32, i: u64) -> u64 {
+    ((~x.to_bits()).to_u64() << 16) | i
+}
+
+@inline(always)
+priv fn lift_noise(noise: f32, step: f32, x: f32) -> f32 {
+    let err = step - x
+    std.f32.max(noise + err * err - x * x, 0.0)
+}
+
+@overflow(wrap)
+priv fn lift_candidates(ax: [f32], ix: [u16], least: f32, mut order: [u64; 192]) -> (u64, f32) {
+    let count: u64 = 0
+    let largest: f32 = 0.0
+    for i in 0..ax.len() {
+        let x = ax[i]
+        if ix[i] == 0 && x >= least {
+            order[count] = lift_key(x, i)
+            count += 1
+            largest = std.f32.max(largest, x)
+        }
+    }
+    (count, largest)
+}
+
+// Once the Huffman table and count1 region are fixed, quads may straddle
+// bands. Charge each new one at its exact cost in the current quad.
+@overflow(wrap)
+priv fn lift_end(g: Granule, t: Tables, mut c: Choice, price: f32, mut coding: Coding,
+                 mut state: [(f32, f32); 39], mut d_band: [f32; 39]) -> f32 {
+    let big = coding.big_values * 2
+    let limit = big + coding.quads * 4
+    let table = coding.quad_table.to_u64()
+    let change: f32 = 0.0
+    let order = [0u64; 192]
+    for b in 0..g.layout.nbands {
+        if !g.airy[b] { continue }
+        let start = g.layout.edges[b]
+        let lo = std.num.max(start, big)
+        let hi = std.num.min(g.layout.edges[b + 1], limit)
+        if lo >= hi { continue }
+        let large = for i in start..lo {
+            if c.ix[i] > 1 { break true }
+        } else { false }
+        if large { continue }
+        let step = t.step[std.num.clamp(exponent(g, c, b) + 256, 0, 511).to_u64()]
+        let full = t.shape.lift * g.energy[b]
+        let one = step * step
+        let (noise, left) = state[b]
+        if left + 0.5 * one > full { continue }
+        let (count, largest) = lift_candidates(g.abs_x[lo..hi], c.ix[lo..hi], t.shape.lift_least * step, mut order)
+        if count == 0 { continue }
+        let was = d_band[b]
+        let d = was
+        let best = distortion(g.weight[b], lift_noise(noise, step, largest), left + one)
+        if best - d + price >= 0.0 { continue }
+        std.slice.sort_unstable(mut order[0..count])
+        let refused = std.i32.MAX
+        for j in 0..count {
+            if left + 0.5 * one > full || refused <= 1 { break }
+            let i = lo + (order[j] & 0xffff)
+            let q = big + (i - big) / 4 * 4
+            let v = ((c.ix[q] << 3) | (c.ix[q + 1] << 2) | (c.ix[q + 2] << 1) | c.ix[q + 3]).to_u64()
+            let added = v | (8u64 >> (i - q))
+            let bits = QUAD_BITS[table][added].to_i32() - QUAD_BITS[table][v].to_i32()
+            if bits >= refused { continue }
+            let n2 = lift_noise(noise, step, g.abs_x[i])
+            let d2 = distortion(g.weight[b], n2, left + one)
+            if d2 - d + price * bits.to_f32() >= 0.0 {
+                refused = bits
+                continue
+            }
+            c.ix[i] = 1
+            coding.bits += bits.to_u64()
+            noise = n2
+            left += one
+            d = d2
+            refused = std.i32.MAX
+        }
+        if d != was {
+            state[b] = (noise, left)
+            d_band[b] = d
+            change += d - was
+        }
+    }
+    change
+}
+
+@overflow(wrap)
+priv fn lift(g: Granule, t: Tables, mut c: Choice, price: f32, mut state: [(f32, f32); 39],
+             mut steps: [f32; 39], mut maxima: [u16; 39]) {
+    for b in 0..g.layout.nbands {
+        if !g.airy[b] || maxima[b] > 1 { continue }
+        let step = t.step[std.num.clamp(exponent(g, c, b) + 256, 0, 511).to_u64()]
+        // A zero is less than half a step. Only the recovered energy
+        // can pay for the extra noise and at least one bit.
+        let w = g.weight[b]
+        let lost = std.f32.max(1.0 - state[b].1 * w.energy, 0.0)
+        let less = std.f32.max(lost - step * step * w.energy, 0.0)
+        if w.scale * w.loss * (lost * lost - less * less) <= price { continue }
+        let start = g.layout.edges[b]
+        let end = g.layout.edges[b + 1]
+        if lift_band(g, t, b, step, mut c.ix[start..end], state[b], price) is .Some(lifted) {
+            state[b] = lifted
+            steps[b] = step
+            maxima[b] = 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LiftResult {
+    noise: f32
+    left: f32
+    d: f32
+    bits: i32
+}
+
+// Both band quantization and curve estimation use quads aligned to the
+// start of the band. Keep both costs so the cheaper table can change.
+@overflow(wrap)
+priv fn lift_quads(w: Weight, ax: [f32], order: [u64], mut quads: [u8],
+                   step: f32, least: f32, full: f32, price: f32,
+                   state: (f32, f32), initial: f32) -> Option<LiftResult> {
+    let (noise, left) = state
+    let one = step * step
+    let d = initial
+    let a: i32 = 0
+    let plain: i32 = 0
+    for j in 0..quads.len() {
+        let v = quads[j].to_u64()
+        a += QUAD_BITS[0][v].to_i32()
+        plain += QUAD_BITS[1][v].to_i32()
+    }
+    let changed = false
+    let refused = std.i32.MAX
+    for j in 0..order.len() {
+        let i = order[j] & 0xffff
+        let x = ax[i]
+        if x < least || left + 0.5 * one > full { break }
+        let q = i >> 2
+        let bit = 8u64 >> (i & 3)
+        let v = quads[q].to_u64()
+        if (v & bit) != 0 { continue }
+        let added = v | bit
+        let a2 = a + QUAD_BITS[0][added].to_i32() - QUAD_BITS[0][v].to_i32()
+        let bits = std.num.min(a2, plain + 1) - std.num.min(a, plain)
+        // The next smaller line adds more noise. After a refusal it has
+        // to cost fewer bits to be worth considering.
+        if bits >= refused { continue }
+        let n2 = lift_noise(noise, step, x)
+        let d2 = distortion(w, n2, left + one)
+        if d2 - d + price * bits.to_f32() >= 0.0 {
+            refused = bits
+            continue
+        }
+        quads[q] = added.to_u8()
+        noise = n2
+        left += one
+        d = d2
+        a = a2
+        plain += 1
+        changed = true
+        refused = std.i32.MAX
+    }
+    if !changed { return .None }
+    .Some(LiftResult { noise, left, d, bits: std.num.min(a, plain) })
+}
+
+@overflow(wrap)
+priv fn lift_band(g: Granule, t: Tables, b: u64, step: f32, mut ix: [u16],
+                  state: (f32, f32), price: f32) -> Option<(f32, f32)> {
+    let full = t.shape.lift * g.energy[b]
+    let one = step * step
+    let (noise, left) = state
+    if left + 0.5 * one > full { return .None }
+    let ax = g.abs_x[g.layout.edges[b]..g.layout.edges[b + 1]]
+    let least = t.shape.lift_least * step
+    let order = [0u64; 192]
+    let (count, largest) = lift_candidates(ax, ix, least, mut order)
+    if count == 0 { return .None }
+    let w = g.weight[b]
+    let d = distortion(w, noise, left)
+    let best = distortion(w, lift_noise(noise, step, largest), left + one)
+    if best - d + price >= 0.0 { return .None }
+    std.slice.sort_unstable(mut order[0..count])
+    let quads = [0u8; 48]
+    for i in 0..ix.len() {
+        quads[i >> 2] |= ix[i].to_u8() << (3 - (i & 3)).to_u8()
+    }
+    let nq = (ix.len() + 3) / 4
+    let .Some(result) = lift_quads(w, ax, order[0..count], mut quads[0..nq], step, least, full, price, state, d)
+        else { return .None }
+    for i in 0..ix.len() {
+        ix[i] = ((quads[i >> 2] >> (3 - (i & 3)).to_u8()) & 1).to_u16()
+    }
+    .Some((result.noise, result.left))
+}
+
+// Branchless single-pass scan: count ones, sum magnitudes of ones in line order, and find max zeroed line.
+@inline(always) @overflow(wrap)
+priv fn lift_scan(root: [f32], ax: [f32], inv: f32, round: f32) -> (u32, f32, f32) {
+    let n = root.len()
+    let xs = ax[0..n]
+    let iv = std.simd.f32x4.splat(inv)
+    let bias = std.simd.f32x4.splat(round)
+    let one4 = std.simd.f32x4.splat(1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    let large = zero
+    let ones: u32 = 0
+    let sum: f32 = 0.0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let q = std.simd.f32x4.load_slice(root, i) * iv + bias
+        let mask = q >= one4
+        ones += mask.bitmask().popcount()
+        let x = std.simd.f32x4.load_slice(xs, i)
+        let taken = std.simd.f32x4.select(mask, x, zero)
+        sum = (((sum + taken.lane(0)) + taken.lane(1)) + taken.lane(2)) + taken.lane(3)
+        large = std.simd.f32x4.max(std.simd.f32x4.select(mask, zero, x), large)
+        i += 4
+    }
+    let largest = large.reduce_max()
+    while i < n {
+        if root[i] * inv + round >= 1.0 {
+            ones += 1
+            sum += xs[i]
+        } else if xs[i] > largest {
+            largest = xs[i]
+        }
+        i += 1
+    }
+    (ones, largest, sum)
+}
+
+// Curve noise and energy are summed in line order, unlike finish_band.
+// The caller clears the quads, including the tail above the lowpass.
+@overflow(wrap)
+priv fn lift_curve_state(root: [f32], ax: [f32], inv: f32, round: f32, step: f32,
+                         mut quads: [u8]) -> (f32, f32) {
+    let iv = std.simd.f32x4.splat(inv)
+    let bias = std.simd.f32x4.splat(round)
+    let scale = std.simd.f32x4.splat(step)
+    let zero = std.simd.f32x4.splat(0.0)
+    let noise: f32 = 0.0
+    let left: f32 = 0.0
+    let i: u64 = 0
+    while i + 4 <= root.len() {
+        let q = std.simd.f32x4.load_slice(root, i) * iv + bias
+        let mask = q >= std.simd.f32x4.splat(1.0)
+        let bits = mask.bitmask()
+        quads[i >> 2] = (((bits & 1) << 3) | ((bits & 2) << 1) | ((bits & 4) >> 1) | (bits >> 3)).to_u8()
+        let y = std.simd.f32x4.select(mask, scale, zero)
+        let err = std.simd.f32x4.load_slice(ax, i) - y
+        let e2 = err * err
+        let y2 = y * y
+        noise += e2.lane(0)
+        noise += e2.lane(1)
+        noise += e2.lane(2)
+        noise += e2.lane(3)
+        left += y2.lane(0)
+        left += y2.lane(1)
+        left += y2.lane(2)
+        left += y2.lane(3)
+        i += 4
+    }
+    while i < root.len() {
+        let is_one = root[i] * inv + round >= 1.0
+        if is_one { quads[i >> 2] |= 8u8 >> (i & 3).to_u8() }
+        let y = if is_one { step } else { 0.0 }
+        let err = ax[i] - y
+        noise += err * err
+        left += y * y
+        i += 1
+    }
+    (noise, left)
+}
+
+// Estimate the effect of lifting at every step that produces only zeroes
+// and ones. Without a target, price a bit at the next finer step's slope.
+@overflow(wrap)
+priv fn lift_curve(g: Granule, t: Tables, b: u64, mut c: Curve, target: Option<f32>, hi: Option<f32>) {
+    if !g.airy[b] || c.first >= STEPS - 1 { return }
+    let start = g.layout.edges[b]
+    let end = g.layout.edges[b + 1]
+    let n = end - start
+    let nq = (n + 3) / 4
+    let ax = g.abs_x[start..end]
+    let root = g.root[start..end]
+    let peak_root = g.peak_root[b]
+    let round = t.shape.round
+    let w = g.weight[b]
+    let best = std.f32.INFINITY
+    if target is .Some(p) {
+        let k = STEPS - 1 - std.num.clamp(c.zero - c.best_e, 0, STEPS.to_i32() - 1).to_u64()
+        best = c.d[k] + p * c.r[k]
+    }
+    let coarse = if hi is .Some(p) {
+        24.0 * p * n.to_f32()
+    } else if target is .Some(p) {
+        24.0 * p * n.to_f32()
+    } else { std.f32.MAX }
+    let full = t.shape.lift * g.energy[b]
+    let nz = n
+    while nz > 0 && ax[nz - 1] == 0.0 { nz -= 1 }
+    let order = [0u64; 192]
+    let count: u64 = 0
+    let sorted = false
+    let quads = [0u8; 48]
+    let k = STEPS - 1
+    while k > c.first {
+        k -= 1
+        let e = c.zero - (STEPS - 1 - k).to_i32()
+        if e < -UNITY { break }
+        let idx = (e + 256).to_u64()
+        let step = t.step[idx]
+        let inv = t.inverse[idx]
+        let peak_q = peak_root * inv + round
+        if peak_q >= 2.0 { break }
+        if c.d[k] > coarse { continue }
+        let price = if target is .Some(p) {
+            p
+        } else if k > c.first && c.r[k - 1] > c.r[k] {
+            std.f32.max((c.d[k] - c.d[k - 1]) / (c.r[k - 1] - c.r[k]), 0.0)
+        } else { continue }
+        let one = step * step
+        let less = std.f32.max(1.0 - one * w.energy, 0.0)
+        if w.scale * w.loss * (1.0 - less * less) <= price { continue }
+        let least = t.shape.lift_least * step
+        let all_zero = peak_q < 1.0
+        let noise = g.energy[b]
+        let left: f32 = 0.0
+        let largest = g.peak_x[b]
+        if all_zero {
+            if 0.5 * one > full { break }
+            if largest < least { continue }
+        } else {
+            let (ones, candidate, sum) = lift_scan(root[0..nz], ax[0..nz], inv, round)
+            left = ones.to_f32() * one
+            if left + 0.5 * one > full { break }
+            largest = candidate
+            if largest < least { continue }
+            noise = std.f32.max(g.energy[b] + left - 2.0 * step * sum, 0.0)
+        }
+        let d = distortion(w, noise, left)
+        let at_best = distortion(w, lift_noise(noise, step, largest), left + one)
+        if at_best - d + price >= 0.0 { continue }
+        std.slice.fill(mut quads[0..nq], 0)
+        if !all_zero {
+            let exact = lift_curve_state(root[0..nz], ax[0..nz], inv, round, step, mut quads[0..nq])
+            noise = exact.0
+            left = exact.1
+            d = distortion(w, noise, left)
+        }
+        if !sorted {
+            // One sort serves this and every finer step that can still
+            // have a peak below two. Omit lines too small for all of them.
+            let min_step = step
+            let k2 = k
+            while k2 > c.first {
+                k2 -= 1
+                let e2 = c.zero - (STEPS - 1 - k2).to_i32()
+                if e2 < -UNITY { break }
+                let j = (e2 + 256).to_u64()
+                if peak_root * t.inverse[j] + round >= 2.0 { break }
+                min_step = t.step[j]
+            }
+            let floor = t.shape.lift_least * min_step
+            for i in 0..nz {
+                if ax[i] >= floor {
+                    order[count] = lift_key(ax[i], i)
+                    count += 1
+                }
+            }
+            std.slice.sort_unstable(mut order[0..count])
+            sorted = true
+        }
+        let .Some(result) = lift_quads(w, ax, order[0..count], mut quads[0..nq],
+            step, least, full, price, (noise, left), d) else { continue }
+        // A partial quad at the band edge can only be priced as pairs.
+        let pairs: u32 = 0
+        for j in 0..(n / 4) {
+            pairs += PAIR_QUAD1[quads[j].to_u64()] & 0xffff
+        }
+        if n % 4 >= 2 {
+            let pair = quads[n / 4] >> 2
+            let off = ((pair >> 1) << 4) | (pair & 1)
+            pairs += t.packed.len_sign[HUFF_BOOK[1].to_u64()][off.to_u64()].to_u32()
+        }
+        let bits = if n % 4 == 0 {
+            std.num.min(pairs, result.bits.to_u32())
+        } else { pairs }.to_f32()
+        let cost = result.d + price * bits
+        if cost < c.d[k] + price * c.r[k] {
+            c.d[k] = result.d
+            c.r[k] = bits
+            if target.is_some() && cost < best {
+                best = cost
+                c.best_e = e
+            }
+        }
+    }
+}

@@ -1,0 +1,100 @@
+namespace velvet
+
+// A known minimum at a chosen number of steps below the empty band.
+// Missing by one step costs more than all the scalefactor bits combined.
+priv fn search_test_curve(steps: u64) -> Curve {
+    let c = Curve { zero: 2, first: 0, width: 4.0 }
+    for i in 0..64 {
+        let d = (63 - i).to_f32() - steps.to_f32()
+        c.d[i] = 256.0 * d * d
+    }
+    c
+}
+
+test "long gain search reaches both width limits and the pretab offset" {
+    let curves = [search_test_curve(0); 22]
+    curves[0] = search_test_curve(60)
+    for b in 11..21 { curves[b] = search_test_curve(4 * PRETAB[b].to_u64()) }
+    curves[17] = search_test_curve(40)
+    let c = Choice {}
+    assert search_long(curves, 1.0, mut c)
+    assert c.gain == 212 && c.scale == 1 && c.preflag && c.compress == 15
+    assert c.sf[0] == 15 && c.sf[17] == 7
+    for b in 1..39 {
+        if b != 17 { assert c.sf[b] == 0 }
+    }
+}
+
+test "short gain search keeps each window's subblock gain" {
+    let curves = [search_test_curve(3); 39]
+    for b in 0..13 {
+        curves[3 * b + 1] = search_test_curve(27)
+        curves[3 * b + 2] = search_test_curve(59)
+    }
+    curves[0] = search_test_curve(63)
+    curves[18] = search_test_curve(31)
+    let c = Choice {}
+    assert search_short(curves, 1.0, mut c)
+    assert c.gain == 209 && c.scale == 1 && !c.preflag && c.compress == 15
+    assert c.subblock[0] == 0 && c.subblock[1] == 3 && c.subblock[2] == 7
+    assert c.sf[0] == 15 && c.sf[18] == 7
+    for b in 1..39 {
+        if b != 18 { assert c.sf[b] == 0 }
+    }
+}
+
+test "equal costs favor the coarsest exponent and the first configuration" {
+    let curve = search_test_curve(6)
+    curve.d[3] = 0.0
+    curve.d[55] = 0.0
+    assert search_exponent(curve, 1.0) == -4
+    let c = Choice {}
+    assert search_long([Curve {}; 22], 1.0, mut c)
+    assert c.gain == 10 && c.scale == 0 && c.compress == 0 && !c.preflag
+    assert search_short([Curve {}; 39], 1.0, mut c)
+    assert c.gain == 10 && c.scale == 0 && c.compress == 0
+    for sub in c.subblock { assert sub == 0 }
+}
+
+test "cost row extends either end of the measured curve" {
+    let curve = Curve { zero: 0, first: 62, width: 4.0 }
+    curve.d[63] = 9.0
+    curve.d[62] = 1.0
+    curve.r[62] = 3.0
+    let cost = [0.0f32; 5]
+    search_row(curve, 2.0, 1, mut cost)
+    assert cost[0] == 9.0 && cost[1] == 9.0 && cost[2] == 7.0
+    assert cost[3] == 8.5 && cost[4] == 10.0
+    search_row(curve, 2.0, -3, mut cost)
+    assert cost[0] == 10.0 && cost[4] == 16.0
+}
+
+// At the initial price this signal needs more than twice the bit limit.
+// Compare both the retry and the empty fallback with the portable encoder.
+test "fit retries oversize granules and handles the empty fallback" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let x = [0.0f32; 576]
+    let seed = 1u32
+    for i in 0..576 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        x[i] = (seed >> 16).to_f32() / 65536.0 - 0.5
+    }
+    for block in [Block.Long, Block.Short] {
+        let layout = Layout.new(block, 0, t.shape)
+        let g = Granule.new(x, [1e-9; 39], [1.0; 39], false, layout, t)
+        measure(mut g, t, 0.0, .None, .None)
+        let c = fit(g, t, 1e-6, true)
+        let empty = fit(g, t, 1e30, true)
+        assert empty.bits == 0 && empty.gain == UNITY.to_u8()
+        if block == .Long {
+            assert c.bits == 3574 && c.distortion.to_bits() == 1253136055
+            assert c.gain == 191 && c.compress == 6 && c.preflag
+            assert empty.distortion.to_bits() == 1309399454
+        } else {
+            assert c.bits == 3866 && c.distortion.to_bits() == 1237469266
+            assert c.gain == 204 && c.compress == 0 && !c.preflag
+            for sub in c.subblock { assert sub == 3 }
+            assert empty.distortion.to_bits() == 1311028570
+        }
+    }
+}

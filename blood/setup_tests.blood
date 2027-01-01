@@ -1,0 +1,37 @@
+namespace velvet
+
+test "long and short layouts account for all spectral lines" {
+    for rate in 0..3 {
+        for block in [Block.Long, Block.Start, Block.Short, Block.Stop] {
+            let l = Layout.new(block, rate, Shape {})
+            assert l.edges[0] == 0 && l.edges[l.nbands] == 576
+            assert l.long_edges().len() == (if block == .Long { 23u64 } else { 0 })
+            if block == .Short {
+                for b in 0..13 {
+                    let width = SFB_SHORT[rate][b + 1] - SFB_SHORT[rate][b]
+                    for w in 0..3 {
+                        let i = b * 3 + w
+                        assert l.edges[i + 1] - l.edges[i] == width
+                        assert !l.band_lift[i]
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "granule records signs and energy separately" {
+    let t = Tables.new(48.0, 2, 44100.0, false)
+    assert t.shape.lowpass == 15100.0
+    assert POW43_TABLE[0] == 0.0 && POW43_TABLE[8] == 16.0
+    assert t.step[256] == 1.0 && t.inverse[256] == 1.0
+    let l = Layout.new(.Long, 0, t.shape)
+    let x = [0.0f32; 576]
+    x[0] = -3.0
+    x[1] = 4.0
+    let g = Granule.new(x, [1.0; 22], [1.0; 22], false, l, t)
+    assert g.neg[0] == 1 && g.neg[1] == 0
+    assert g.energy[0] == 25.0 && g.peak_x[0] == 4.0
+    assert g.weight[1].energy == 0.0
+    assert need(g) > 0.0
+}

@@ -1,0 +1,192 @@
+namespace velvet
+
+@derive(Copy)
+priv struct Params {
+    // Length of the Hann window of the long analysis, in samples.
+    long_window: f32 = 1632.0
+    // Signal-to-mask ratio of a tonal masker at 0 Bark, and its growth per Bark (dB).
+    tone_offset: f32 = 20.0
+    tone_slope: f32 = -0.6038
+    // Signal-to-mask ratio of a noise masker (dB).
+    noise_offset: f32 = 3.859
+    // Spectral flatness (dB below 0) at which a region starts to count as tonal, and at which it is fully tonal.
+    flat_lo: f32 = 3.285
+    flat_hi: f32 = 18.41
+    // Half width of the region over which flatness is measured (Bark).
+    flat_width: f32 = 0.2
+    // Spreading slopes towards higher and lower frequencies (dB per Bark).
+    spread_up: f32 = 25.01
+    spread_down: f32 = 23.87
+    // Exponent of the addition of maskers (1 adds powers).
+    add_exp: f32 = 0.8022
+    // How much of the gain of the spreading function is normalised away (0..1).
+    spread_norm: f32 = 1.036
+    // Strength of the reduction of long thresholds for quiet moments within the window, and its limit (dB).
+    pre_strength: f32 = 0.2881
+    pre_limit: f32 = 14.29
+    // Decay of forward masking between short windows 192 samples apart (dB).
+    post_decay: f32 = 6.859
+    // Decay of masking from one short window to the next, and back to the one before (dB).
+    short_post: f32 = 8.0
+    short_pre: f32 = 14.0
+    // The same as `pre_strength` for short windows, against the windows beside them.
+    short_strength: f32 = 0.3
+    // Exponent of the mean of threshold densities within a scalefactor band.
+    band_exp: f32 = -0.9165
+    // Rise of the high-passed envelope that counts as an attack (dB), and the lowest level it needs (dB re full scale).
+    attack_rise: f32 = 13.86
+    attack_floor: f32 = -66.07
+    // Ratio of the mean to the geometric mean of that envelope that counts as a series of pulses (dB).
+    pulse: f32 = 10.0
+    // Shift of the region whose attacks make a granule short (samples).
+    attack_shift: f32 = 95.92
+    // Binaural masking level difference at low frequencies (dB) and the frequency by which it has gone (Bark).
+    bmld: f32 = 6.195
+    bmld_end: f32 = 11.44
+    // Limit of the M and S thresholds relative to the smaller of those of L and R (dB).
+    ms_cap: f32 = 2.319
+    // The same for S alone, on top of `ms_cap`.
+    side_cap: f32 = 0.4109
+    // Trim of the S threshold below about 10 Bark and above about 18 Bark (dB).
+    side_trim_lo: f32 = 0.001898
+    side_trim_hi: f32 = 1.318
+    // Exponent applied to threshold / energy of each band: below 1, bands are treated more alike.
+    smr_exp: f32 = 0.9493
+    // Signal-to-mask ratio (dB) that `smr_exp` leaves unchanged.
+    smr_pivot: f32 = 14.42
+    // Loudness (dB) at and above which the threshold in quiet is nominal, slope below, release (dB per frame).
+    quiet_level: f32 = -5.476
+    quiet_slope: f32 = 0.2493
+    quiet_release: f32 = 0.2017
+    // Threshold trims in dB at 1, 5, 9, 11, 13, 15, 17, 19, 21 and 23 Bark.
+    trim0: f32 = -5.465
+    trim1: f32 = -8.641
+    trim2: f32 = -7.265
+    trim3: f32 = -6.009
+    trim4: f32 = -5.179
+    trim5: f32 = -5.491
+    trim6: f32 = -3.705
+    trim7: f32 = -2.064
+    trim8: f32 = -1.959
+    trim9: f32 = 3.368
+    // What a halving of the bitrate below 128 kbps in stereo adds (`low`), and a doubling above it (`high`), to
+    // `pre_strength`, `attack_rise`, `smr_exp`, both side trims, the trims up to 5 Bark, and those at 15 Bark and above.
+    pre_low: f32 = 0.0
+    pre_high: f32 = 0.0
+    rise_low: f32 = 0.1098
+    rise_high: f32 = 0.0
+    smr_low: f32 = -0.002429
+    smr_high: f32 = 0.0
+    side_low: f32 = 0.453
+    side_high: f32 = -2.0
+    bass_low: f32 = -1.967
+    bass_high: f32 = 0.0
+    treble_low: f32 = -0.02193
+    treble_high: f32 = 0.1698
+}
+
+@derive(Copy)
+priv struct Shape {
+    // Cost of a band whose energy is lost completely.
+    loss: f32 = 2.824
+    // How the cost of a loss falls with the bitrate: exponent of the bits per line.
+    scarce: f32 = 0.7902
+    // Exponent of the band width in the weight of a band; 0 counts all bands alike.
+    width: f32 = 0.4807
+    // Exponent of noise / allowed noise.
+    power: f32 = 0.7052
+    // Energy / allowed noise at which half of the cost of a loss applies.
+    gate: f32 = 0.397
+    // Level of the threshold in quiet (dB).
+    hush: f32 = -3.86
+    // Levels above the likely one for which both stereo modes are kept if their costs are close: part of the cost.
+    decide: f32 = 0.0
+    // Distortion per line, in prices of the finest level, that needs no finer step.
+    refine: f32 = 0.5
+    // Rounding of the values in the curves.
+    round: f32 = 0.40
+    // Rounding of the values before single ones are lowered.
+    up: f32 = 0.405
+    // Exponent of the energy of a band, relative to that of the time around it, in its weight.
+    surge: f32 = 0.144
+    // Frames over which that energy is averaged.
+    span: f32 = 16.0
+    // What a halving of the bitrate adds below the reference.
+    power_low: f32 = 0.2351
+    width_low: f32 = 0.2625
+    hush_low: f32 = 1.022
+    surge_low: f32 = -0.004109
+    // What a doubling of the bitrate adds above the reference.
+    power_high: f32 = 0.05848
+    width_high: f32 = 0.02065
+    hush_high: f32 = -0.7025
+    surge_high: f32 = 0.04309
+    fade_high: f32 = 0.03
+    // Exponent of the bits per line in `loss` above the reference.
+    plenty: f32 = -0.3886
+    // Price of a bit in VBR; 0 follows the quality.
+    vbr: f32 = 0.0
+    // Factor on the price for frames of short blocks: they need more than others for the same impression.
+    vbr_short: f32 = 0.25
+    // How fast the prices of the levels fall as the bits per line grow: exponent.
+    ladder: f32 = 2.399
+    // Lines above this frequency are dropped; 0 follows the bitrate.
+    lowpass: f32 = 0.0
+    // Factor on the curve of cutoff frequencies.
+    pass: f32 = 1.004
+    // What a halving of the bitrate adds to that factor.
+    pass_low: f32 = 0.002486
+    // How the cost of a loss changes from the lowest band to the highest: exponent of 2.
+    loss_tilt: f32 = -0.003412
+    // Exponent of 2 on the cost of a loss in the side channel.
+    loss_side: f32 = -1.442
+    // Exponent of 2 on the weight of noise in short blocks.
+    brief: f32 = 0.8
+    // Extra exponent of the surge in short blocks.
+    surge_short: f32 = 0.2
+    // Bits by which the curves may be wrong about a better scalefactor.
+    spare_band: f32 = 12.0
+    // How the exponent of the noise changes from the lowest band to the highest.
+    power_tilt: f32 = 0.08822
+    // Weight of noise that follows the share of the band in the loudness of its granule: exponent.
+    mix: f32 = -0.03798
+    // Exponent of the energy of a band, relative to the greatest in its granule, in the weight of its noise.
+    fade: f32 = 0.01286
+    // The same for the cost of a loss.
+    loss_fade: f32 = -0.003356
+    // Both stereo modes are coded in full if their expected costs differ by less than this part.
+    both: f32 = 0.0
+    // What a doubling of the bitrate above the reference adds to `up`.
+    up_high: f32 = 0.03
+    // Share of the energy of a diffuse band of zeros and ones up to which zeros may become ones; 0 leaves them.
+    lift: f32 = 1.0
+    // Least magnitude of a line that may become a one, as a part of the step.
+    lift_least: f32 = 0.3
+    // Frequency (Hz) from which bands may be lifted, and from which ones are removed only by the exact distortion.
+    lift_from: f32 = 2500.0
+    // Evenness of a band, (sum of magnitudes)^2 / (lines * energy), from which it counts as diffuse: 1 / lines for
+    // a single peak, 0.64 for noise.
+    lift_even: f32 = 0.35
+}
+
+pub fn Params.at(doublings: f32) -> Params {
+    let p = Params {}
+    let low = -doublings.min(0.0)
+    let high = doublings.max(0.0)
+    p.pre_strength = (p.pre_strength + (low * p.pre_low + high * p.pre_high)).max(0.0)
+    p.attack_rise = (p.attack_rise + (low * p.rise_low + high * p.rise_high)).max(4.0)
+    p.smr_exp = (p.smr_exp + (low * p.smr_low + high * p.smr_high)).clamp(0.3, 1.6)
+    let side = low * p.side_low + high * p.side_high
+    p.side_trim_lo += side
+    p.side_trim_hi += side
+    let bass = low * p.bass_low + high * p.bass_high
+    p.trim0 += bass
+    p.trim1 += bass
+    let treble = low * p.treble_low + high * p.treble_high
+    p.trim5 += treble
+    p.trim6 += treble
+    p.trim7 += treble
+    p.trim8 += treble
+    p.trim9 += treble
+    p
+}

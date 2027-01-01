@@ -1,0 +1,56 @@
+namespace velvet
+
+test "a part before another has at least 32 bits behind it" {
+    assert safe_parts([379, 104, 301, 11], 5) == 3
+    assert safe_parts([379, 104, 301, 11], 21) == 4
+    assert safe_parts([379, 104, 301, 0], 0) == 4
+    assert safe_parts([379, 9, 9, 9], 0) == 1
+    assert safe_parts([379, 104, 9, 30], 0) == 3
+    assert safe_parts([0, 0, 0, 0], 0) == 4
+    assert safe_parts([], 0) == 0
+}
+
+test "CBR padding and available space" {
+    let p = Packer.new(.Cbr(128), 2, 0, 44100, 16000.0)
+    let total: u64 = 0
+    for i in 0..44100 { total += p.size(128, p.padding(i)) }
+    assert total == 144000 * 128
+    assert p.reservoir(128) == 511
+    let h = Packer.new(.Cbr(320), 1, 2, 32000, 16000.0)
+    assert h.reservoir(320) == 0
+    assert h.room(320, false) == 1419
+}
+
+test "incremental frame output keeps only outstanding frames" {
+    let p = Packer.new(.Cbr(128), 2, 0, 44100, 16000.0)
+    let header = p.header(false, 0)
+    let part: Vec<u8> = [42]
+    p.flush(mut part, false)
+    assert part[0] == 42 && std.slice.eq(part[1..part.len()], header)
+    part.clear()
+    let layout = Layout.new(.Long, 0, Shape {})
+    let set = Vec.filled(4, Granule { layout })
+    let ahead: Vec<Analysis> = [Analysis { granules: move set, ms: false, lowest: 0, blocks: [.Long, .Long] }]
+    let point = Point { level: 0, bytes: 0, distortion: 0.0 }
+    let levels: Vec<Level> = [Level { ms: false, point, choice: Vec.filled(4, Choice { gain: 10 }) }]
+    let bytes = 0u64
+    let checksum = 0u16
+    for i in 0..100 {
+        let _ = p.write_chunk(i, ahead, mut levels)
+        p.flush(mut part, false)
+        if i < 2 { assert part.is_empty() }
+        assert p.output.len() <= 2 * 418
+        checksum = crc16(checksum, part)
+        bytes += part.len()
+        part.clear()
+    }
+    p.flush(mut part, true)
+    checksum = crc16(checksum, part)
+    bytes += part.len()
+    assert bytes == 100 * 144000 * 128 / 44100
+    assert p.output.is_empty() && p.pending.is_empty() && p.held == 0
+    let final_header = p.header(true, 113000)
+    assert std.bytes.load_u32_be(final_header, 48).to_u64() == bytes + header.len() - 1
+    assert std.bytes.load_u16_be(final_header, 156 + 32) == checksum
+    assert std.slice.eq(p.header(false, 0), header)
+}

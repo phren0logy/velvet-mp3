@@ -1,0 +1,93 @@
+namespace velvet
+
+test "Huffman books count signs and linbits" {
+    let p = Packed.new()
+    for x in 0..256 {
+        let pair = [x.to_u16() >> 4, x.to_u16() & 15]
+        let m = std.num.max(pair[0], pair[1])
+        let t = p.best_table(pair)
+        assert can_code(t.0, m)
+        assert t.1 == p.pair_bits(pair, t.0)
+        assert t == p.best_table_with_max(pair, m)
+        assert huff_least(p.w4[x], m) <= t.1
+    }
+    for t in 16..32 {
+        let top = 14u16 + (1u16 << LINBITS[t])
+        assert can_code(t.to_u8(), top)
+        assert !can_code(t.to_u8(), top + 1)
+        let cost = p.len_sign[HUFF_BOOK[t].to_u64()][255].to_u64() + 2 * LINBITS[t].to_u64()
+        assert p.bits_near([top, 15], .Some(t.to_u8())) == cost
+    }
+    for t in 0..32 {
+        let table: Option<u8> = .Some(t.to_u8())
+        assert p.bits_near([0u16; 18], table) == p.zero_bits(18, table)
+    }
+    assert p.bits_near([0u16; 18], .None) == p.zero_bits(18, .None)
+    assert p.bits_near([8206, 0], .Some(1)) == p.best_table([8206, 0]).1
+}
+
+// These plans and bytes come from src/huffman.rs. Start three bits
+// into a word so the first escape straddles a writer flush.
+priv fn check_huff_bytes(p: Packed, ix: [u16; 576], edges: [u64], want: Coding, bytes: [u8]) {
+    let c = plan(p, ix, edges)
+    assert c == want
+    let neg = [0u8; 576]
+    for i in 0..576 {
+        if i % 3 == 1 { neg[i] = 1 }
+    }
+    let w = BitWriter.with_capacity(0)
+    w.put(5, 3)
+    write_huffman(mut w, neg, ix, c, edges)
+    assert w.len() == 3 + c.bits
+    w.align()
+    assert w.bytes.len() == bytes.len()
+    for i in 0..bytes.len() { assert w.bytes[i] == bytes[i] }
+}
+
+test "equal Huffman costs preserve the region and quad tie breaks" {
+    let p = Packed.new()
+    let ix = [0u16; 576]
+    assert plan(p, ix, SFB_LONG[0]) == Coding {}
+    for i in 8..12 { ix[i] = 1 }
+    check_huff_bytes(p, ix, SFB_LONG[0],
+        Coding { big_values: 6, table: [0, 0, 3], bits: 8 }, [0xa8, 0xc0])
+    check_huff_bytes(p, ix, [],
+        Coding { big_values: 4, quads: 1, quad_table: 1, bits: 8 }, [0xa0, 0x40])
+}
+
+test "Huffman escapes and signs with and without a quad tail" {
+    let p = Packed.new()
+    let ix = [0u16; 576]
+    let head = [8206u16, 8192, 16, 15, 0, 1, 1, 2, 7, 2, 5, 6]
+    for i in 0..head.len() { ix[i] = head[i] }
+    check_huff_bytes(p, ix, SFB_LONG[0],
+        Coding { big_values: 6, table: [31, 3, 12], bits: 94 },
+        [0xa7, 0xff, 0xf7, 0xfc, 0x66, 0, 0x10, 0, 0x10, 0x28, 0x40, 0x09, 0])
+    ix[12] = 1
+    ix[20] = 1
+    ix[22] = 1
+    ix[23] = 1
+    check_huff_bytes(p, ix, SFB_LONG[0],
+        Coding { big_values: 10, quads: 1, region1: 1, table: [31, 12, 1], quad_table: 1, bits: 107 },
+        [0xa7, 0xff, 0xf7, 0xfc, 0x66, 0, 0x10, 0, 0x18, 0xc8, 0x40, 0x09, 0x2e, 0x88])
+    check_huff_bytes(p, ix, [],
+        Coding { big_values: 6, quads: 3, table: [31, 0, 0], bits: 112 },
+        [0xa7, 0xff, 0xf7, 0xfc, 0x66, 0, 0x10, 0, 0x1a, 0xaa, 0xde, 0x35, 0xa7, 0x40, 0x40])
+}
+
+test "the last Huffman quad fits within the granule" {
+    let p = Packed.new()
+    let ix = [0u16; 576]
+    ix[575] = 1
+    for rate in 0..3 {
+        check_huff_bytes(p, ix, SFB_LONG[rate], Coding { big_values: 286, quads: 1, bits: 5 }, [0xaa])
+    }
+    ix[0] = 31
+    ix[1] = 15
+    ix[4] = 2
+    ix[5] = 1
+    check_huff_bytes(p, ix, SFB_LONG[0],
+        Coding { big_values: 286, quads: 1, table: [25, 2, 0], bits: 33 },
+        [0xa7, 0, 0x3e, 0x2a, 0xa0])
+    assert plan(p, [1u16; 576], []) == Coding { quads: 144, quad_table: 1, bits: 1152 }
+}
