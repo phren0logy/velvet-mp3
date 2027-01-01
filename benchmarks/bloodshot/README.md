@@ -1,5 +1,7 @@
 # Velvet MP3 speed comparison
 
+[Compare the M2 Max MacBook Pro and Intel Linux results](platforms.md) for all nine workloads. The original film below shows the Linux run.
+
 The reference is the Rust CPU encoder at [94bcb2e](https://github.com/marcoarment/velvet-mp3/commit/94bcb2e261e10236eab10860f228e99c382c0f43), built with `cargo build --release`. The [Blood 0.0.29 build](../../blood/README.md#build-and-run) used Clang 22. These results predate the upstream 0.1.1 changes to speed and output.
 
 [Play the 12-second film](velvet-speed.mp4) or [open the full-size chart](velvet-speed.png). The [Bloodshot source](velvet_speed.blood) contains the benchmark snapshot and waveform, so rendering requires no audio files.

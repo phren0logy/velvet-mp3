@@ -2,11 +2,11 @@
 
 This fork adds a [native Blood 0.0.29 encoder and streaming API](blood/README.md) alongside the Rust encoder at [94bcb2e](https://github.com/marcoarment/velvet-mp3/commit/94bcb2e261e10236eab10860f228e99c382c0f43). That revision predates upstream 0.1.1, which changed the encoder and its output checksums.
 
-The Blood port matched that revision byte for byte in 254 comparisons. Across nine workloads on a shared Linux i7-13700K, the median speedup was **1.53×** by single-thread CPU cycles and **2.17×** by 24-thread elapsed time.
+The Blood port matched that revision byte for byte in 193 comparisons on an M2 Max MacBook Pro and 254 on Linux. Across nine workloads, median speedups on the Mac were **1.20×** by single-thread CPU cycles and **1.62×** by 12-thread elapsed time. On a shared Linux i7-13700K, the corresponding results were **1.53×** and **2.17×** with 24 threads for elapsed time.
 
-[Build the Blood CLI](blood/README.md#build-and-run) · [Measurements and methodology](benchmarks/bloodshot/README.md) · [Bloodshot animation](benchmarks/bloodshot/velvet-speed.mp4)
+[Build the Blood CLI](blood/README.md#build-and-run) · [Mac and Linux measurements](benchmarks/bloodshot/platforms.md) · [Bloodshot animation on Linux](benchmarks/bloodshot/velvet-speed.mp4)
 
-![Blood speedup by clip and encoding mode relative to Rust at 94bcb2e](benchmarks/bloodshot/velvet-speed.png)
+![Blood speedup by clip and encoding mode relative to Rust at 94bcb2e on Apple silicon and Linux](benchmarks/bloodshot/velvet-speed-mac-linux.png)
 
 ## Original Velvet MP3 project
 
