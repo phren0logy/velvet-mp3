@@ -1,0 +1,365 @@
+namespace velvet
+
+priv const LEVELS: u64 = 42
+priv const DEAR: f32 = 1e9
+priv const BASE: u64 = 3040
+priv const CENTRE: u64 = 3856
+
+@derive(Copy)
+priv struct Guess {
+    bits: f32 = 0.0
+    distortion: f32 = std.f32.MAX
+}
+
+@derive(Copy)
+priv struct Point {
+    level: u64
+    bytes: u64
+    distortion: f32
+}
+
+priv struct Level {
+    ms: bool
+    point: Point
+    choice: Vec<Choice>
+}
+
+priv struct Analysis {
+    granules: Vec<Granule>
+    ready: Option<Level> = .None
+    blocks: [Block; 2]
+    ms: bool
+    guess: [Guess; 42] = [Guess {}; 42]
+    lowest: u64
+}
+
+// Immutable for the life of an encode. Workers borrow the same tables.
+priv struct Shared {
+    channels: u64
+    threads: u64
+    rate: u64
+    hz: f32
+    vbr: bool
+    prices: [f32; 42]
+    layouts: [Layout; 4]
+    tables: Tables
+    bank: Filterbank
+    hush: f32
+    quiet_long: [f32; 22]
+    quiet_short: [f32; 13]
+    short_to_long: [u64; 13]
+}
+
+priv fn block_index(block: Block) -> u64 {
+    match block {
+        .Long => 0, .Start => 1, .Short => 2, .Stop => 3,
+    }
+}
+
+priv fn right(pcm: [Vec<f32>], start: u64, len: u64) -> [f32] {
+    if pcm.len() == 2 { pcm[1][start..start + len] } else { pcm[0][0..0] }
+}
+
+priv struct Listener {
+    state: PsyState
+    tail: Vec<Windows> = []
+    before: [f32; 22] = [0.0; 22]
+}
+
+priv struct Mask {
+    gr: [PsyGranule; 2]
+    blocks: [Block; 2]
+    quiet: f32 = 0.0
+    surge: [[f32; 22]; 2] = [[1.0; 22]; 2]
+}
+
+// Both directions average over exactly the same span as the lookahead.
+// Only the forward average carries across chunks.
+priv fn surges(s: Shared, mut before: [f32; 22], mut frames: [Mask]) {
+    let keep = exp(-0.5 / s.tables.shape.span.to_f64()).to_f32()
+    for f in mut frames {
+        for k in 0..2 {
+            for b in 0..22 {
+                let e = f.gr[k].energy_long[0][b]
+                if s.channels == 2 { e += f.gr[k].energy_long[1][b] }
+                e += 1.0
+                before[b] = if before[b] == 0.0 { e } else { e + keep * (before[b] - e) }
+                f.surge[k][b] = before[b]
+            }
+        }
+    }
+    let after = [0.0f32; 22]
+    for rev in 0..2 * frames.len() {
+        let i = frames.len() - 1 - rev / 2
+        let k = 1 - rev % 2
+        for b in 0..22 {
+            let e = frames[i].gr[k].energy_long[0][b]
+            if s.channels == 2 { e += frames[i].gr[k].energy_long[1][b] }
+            e += 1.0
+            if rev == 0 { after[b] = e }
+            after[b] = e + keep * (after[b] - e)
+            let mean = 0.5f32 * (frames[i].surge[k][b] + after[b])
+            frames[i].surge[k][b] = (e / mean).clamp(0.01, 100.0)
+        }
+    }
+}
+
+priv fn listen_with_attacks(s: Shared, model: Model, mut listener: Listener, pcm: [Vec<f32>], first: u64, n: u64, attacks: [bool], tail: Vec<Windows>) -> Vec<Mask> needs { std.tasks.Tasks } {
+    let center = CENTRE + 1152 * first
+    let base = center - 576 - 960
+    let blocks = Vec.with_capacity<Block>(2 * n)
+    let exact = Vec.filled(2 * n + 2, false)
+    for i in 0..2 * n {
+        let block = model.block(mut listener.state, attacks[i + 1], attacks[i + 2])
+        blocks.push(block)
+        if block == .Short {
+            for k in 0..3 { exact[i + k] = true }
+        }
+    }
+    exact[2 * n] = true
+    exact[2 * n + 1] = true
+    // Return retained windows directly into their new positions. Appending
+    // a second vector here would copy over 1 MiB on every full chunk.
+    let windows = std.tasks.for_n_bounded(2 * n + 2, s.threads) { i =>
+        if i < tail.len() {
+            tail[i]
+        } else {
+            let start = base + 576 * i
+            model.short(pcm[0][start..start + 1472], right(pcm, start, 1472), exact[i], attacks[i])
+        }
+    }
+    let frames = std.tasks.for_n_bounded(n, s.threads) { i =>
+        let g = i * 2
+        let pos = center + 576 * g - 1024
+        let a = model.granule(pcm[0][pos..pos + 2048], right(pcm, pos, 2048), windows[g..g + 3], blocks[g] == .Short)
+        let b = model.granule(pcm[0][pos + 576..pos + 2624], right(pcm, pos + 576, 2048), windows[g+1..g+4], blocks[g+1] == .Short)
+        Mask { gr: [a, b], blocks: [blocks[g], blocks[g + 1]] }
+    }
+    for f in mut frames {
+        f.quiet = model.quiet(mut listener.state, f.gr[0].loud.max(f.gr[1].loud))
+    }
+    listener.tail = windows.slice(2 * n, 2 * n + 2)
+    surges(s, mut listener.before, mut frames)
+    frames
+}
+
+priv fn allowed_noise(s: Shared, p: PsyGranule, ch: u64, short: bool, q: f32, mut allowed: [f32; 39]) {
+    let factor = 2.0f32 / (32768.0f32 * 32768.0f32)
+    if short {
+        for b in 0..39 {
+            let e = p.energy_short[ch][b / 3][b % 3]
+            let t = p.allowed_short[ch][b / 3][b % 3]
+            allowed[b] = (e * factor * (t / e.max(1e-9))).max(s.quiet_short[b / 3] * q)
+        }
+    } else {
+        for b in 0..22 {
+            let e = p.energy_long[ch][b]
+            let t = p.allowed_long[ch][b]
+            allowed[b] = (e * factor * (t / e.max(1e-9))).max(s.quiet_long[b] * q)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fast_need(x: [f32; 576], layout: Layout, allowed: [f32; 39]) -> f32 {
+    let nb = layout.nbands
+    let energies = [0.0f32; 40]
+    let widths = [0.0f32; 40]
+    for b in 0..nb {
+        let start = layout.edges[b]
+        let end = layout.edges[b + 1]
+        let energy = 0.0f32
+        let slice = x[start..end]
+        let k: u64 = 0
+        while k + 4 <= slice.len() {
+            let v = std.simd.f32x4.load_slice(slice, k)
+            let v2 = v * v
+            energy = (((energy + v2.lane(0)) + v2.lane(1)) + v2.lane(2)) + v2.lane(3)
+            k += 4
+        }
+        while k < slice.len() {
+            let v = slice[k]
+            energy += v * v
+            k += 1
+        }
+        energies[b] = energy
+        widths[b] = (end - start).to_f32()
+    }
+    let logs = [0.0f32; 40]
+    let al = [1.0f32; 40]
+    for b in 0..nb { al[b] = allowed[b].max(1e-20) }
+    let bi: u64 = 0
+    while bi < nb {
+        let ev = std.simd.f32x8.load_slice(energies, bi)
+        let av = std.simd.f32x8.load_slice(al, bi)
+        let lv = fast_log2_pos_x8(x8(1.0) + ev / av)
+        lv.store_slice(mut logs, bi)
+        bi += 8
+    }
+    let total = 0.0f32
+    for b in 0..nb {
+        if energies[b] > 1e-20 {
+            total += widths[b] * logs[b]
+        }
+    }
+    total
+}
+
+priv fn fill_guesses(s: Shared, mut a: Analysis) {
+    let sums = [(0.0f32, 0.0f32); 42]
+    let lo = a.lowest
+    for g in a.granules {
+        if g.silent_cost is .Some(d) {
+            // Empty bands charge one quarter bit per line in the estimate.
+            for i in lo..42 {
+                sums[i].0 += d
+                sums[i].1 += 144.0
+            }
+        } else {
+            estimate(g, s.prices[lo..42], mut sums[lo..42])
+        }
+    }
+    for i in lo..42 {
+        a.guess[i] = Guess { distortion: sums[i].0, bits: sums[i].1 }
+    }
+}
+
+priv fn reanalyze(s: Shared, mut a: Analysis) {
+    let floor = s.prices[0] * s.tables.shape.refine
+    for g in mut a.granules {
+        if g.silent_cost.is_none() { extend_measure(mut g, s.tables, floor, .Some(s.prices[14])) }
+    }
+    a.lowest = 0
+    fill_guesses(s, mut a)
+}
+
+// Both controllers collect indices in frame order. Split the affected range
+// into disjoint slices so workers can extend curves in place without copies.
+priv fn reanalyze_frames(s: Shared, mut ahead: [Analysis], indices: [u64]) needs { std.tasks.Tasks } {
+    if s.threads <= 1 || indices.len() <= 1 {
+        for i in indices { reanalyze(s, mut ahead[i]) }
+        return
+    }
+    let lo = indices[0]
+    let end = indices[indices.len() - 1] + 1
+    let width = 1 + (end - lo - 1) / s.threads
+    std.tasks.par_for_chunks_mut(mut ahead[lo..end], width) { group, mut frames =>
+        let base = lo + group * width
+        let k = std.slice.partition_point(indices, { i => i < base })
+        while k < indices.len() && indices[k] < base + frames.len() {
+            reanalyze(s, mut frames[indices[k] - base])
+            k += 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AnalysisWindow {
+    lowest: u64
+    hi: Option<f32>
+    floor: f32
+}
+
+// CBR and settled ABR use fine steps only near the predicted price.
+priv fn analysis_window(s: Shared, mode: Mode, lowest: u64, abr_steady: bool) -> AnalysisWindow {
+    let cbr = mode is .Cbr(_)
+    let span = if abr_steady { 8u64 } else if cbr { 10u64 } else { 14u64 }
+    let hi: Option<f32> = if s.vbr { .None } else { .Some(s.prices[std.num.min(lowest + span, LEVELS - 2)]) }
+    let refine = if cbr { 0.75f32 } else { s.tables.shape.refine }
+    AnalysisWindow { lowest, hi, floor: s.prices[lowest] * refine }
+}
+
+priv fn analyze(s: Shared, sb: [[[f32; 18]; 32]], frame: Mask, window: AnalysisWindow) -> Analysis {
+    let lines = [[[0.0f32; 576]; 4]; 2]
+    let allowed = [[[0.0f32; 39]; 4]; 2]
+    let need_lr = 0.0f32
+    let need_ms = 0.0f32
+    let cut = s.tables.shape.lowpass * 2.0 / s.hz
+    let shorts = 0u64
+    for gr in 0..2 {
+        let block = frame.blocks[gr]
+        let short = block == .Short
+        if short { shorts += 1 }
+        let n = std.num.min(576u64, if short { (cut * 192.0).to_u64() * 3 } else { (cut * 576.0).to_u64() })
+        for ch in 0..s.channels {
+            let j = gr * s.channels + ch
+            s.bank.mdct_cut(sb[j], sb[j + s.channels], block, n, mut lines[gr][ch])
+            std.slice.fill(mut lines[gr][ch][n..576], 0.0)
+            if short { lines[gr][ch] = reorder(lines[gr][ch], SFB_SHORT[s.rate]) }
+        }
+        let count = if s.channels == 1 { 1u64 } else { 4u64 }
+        for ch in 0..count {
+            allowed_noise(s, frame.gr[gr], ch, short, frame.quiet * s.hush, mut allowed[gr][ch])
+        }
+        if s.channels == 2 {
+            let vh = x8(std.f32.from_bits(0x3f3504f3))
+            let mi: u64 = 0
+            while mi < 576 {
+                let l = std.simd.f32x8.load_slice(lines[gr][0], mi)
+                let r = std.simd.f32x8.load_slice(lines[gr][1], mi)
+                ((l + r) * vh).store_slice(mut lines[gr][2], mi)
+                ((l - r) * vh).store_slice(mut lines[gr][3], mi)
+                mi += 8
+            }
+            let layout = s.layouts[block_index(block)]
+            need_lr += fast_need(lines[gr][0], layout, allowed[gr][0]) + fast_need(lines[gr][1], layout, allowed[gr][1])
+            need_ms += fast_need(lines[gr][2], layout, allowed[gr][2]) + fast_need(lines[gr][3], layout, allowed[gr][3])
+        }
+    }
+    // The portable preset chooses stereo mode once per frame (decide = 0).
+    let ms = s.channels == 2 && need_ms < need_lr
+    let target: Option<f32> = if s.vbr { .Some(s.prices[0] * p_pow(s.tables.shape.vbr_short, 0.5f32 * shorts.to_f32())) } else { .None }
+    let set = Vec.with_capacity<Granule>(2 * s.channels)
+    for gr in 0..2 {
+        let block = frame.blocks[gr]
+        let matter = [1.0f32; 39]
+        if block == .Short {
+            let power = s.tables.shape.surge + s.tables.shape.surge_short
+            for b in 0..13 {
+                let v = fast_exp2(power * fast_log2(frame.surge[gr][s.short_to_long[b]]))
+                for j in 0..3 { matter[3 * b + j] = v }
+            }
+        } else {
+            for b in 0..22 { matter[b] = fast_exp2(s.tables.shape.surge * fast_log2(frame.surge[gr][b])) }
+        }
+        for ch in 0..s.channels {
+            let k = if ms { ch + 2 } else { ch }
+            let g = Granule.new(lines[gr][k], allowed[gr][k], matter, k == 3, s.layouts[block_index(block)], s.tables)
+            // Identical channels often yield an entirely silent side granule.
+            // Its only curve vertex is silence. Preserve even the noise floor
+            // from the approximate logarithm when computing its cost.
+            let silent = for x in g.peak_x { if x != 0.0 { break false } } else { true }
+            if silent {
+                let d = 0.0f32
+                for b in 0..g.layout.nbands { d += distortion(g.weight[b], 0.0, 0.0) }
+                g.silent_cost = .Some(d)
+            } else {
+                measure(mut g, s.tables, window.floor, target, window.hi)
+            }
+            set.push(move g)
+        }
+    }
+    let a = Analysis { granules: move set, blocks: frame.blocks, lowest: window.lowest, ms }
+    if !s.vbr { fill_guesses(s, mut a) }
+    a
+}
+
+priv fn level(s: Shared, a: Analysis, price: f32, full: bool) -> Level {
+    let idx = a.lowest
+    while idx < 41 && s.prices[idx] < price * 0.92 { idx += 1 }
+    let set = a.granules.view_of()
+    let choice = Vec.with_capacity<Choice>(set.len())
+    let bits = 0u64
+    let d = 0.0f32
+    for g in set {
+        let c = if g.silent_cost is .Some(cost) {
+            // The coarsest all-zero exponent is -200. The emergency
+            // candidate uses the neutral gain even for an empty spectrum.
+            Choice { gain: if price >= DEAR { UNITY.to_u8() } else { 10 }, distortion: cost }
+        } else if price >= DEAR { nothing(g) } else { fit(g, s.tables, price, full) }
+        bits += c.bits
+        d += c.distortion
+        choice.push(c)
+    }
+    Level { ms: a.ms, point: Point { level: idx, bytes: (bits + 7) / 8, distortion: d }, choice }
+}

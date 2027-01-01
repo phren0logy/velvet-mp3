@@ -1,0 +1,112 @@
+namespace bloodshot.velvet_platforms
+
+priv const MAC_MODEL: str = "macOS   /   Apple M2 Max"
+priv const ONE: str = "1T  ·  CPU cycles"
+priv const MANY: str = "12T  ·  wall time"
+priv const NOTE: str = "30-second clips   /   6 timed pairs per workload   /   Median of 9 speedups   /   T = threads"
+priv const MAX_RATIO: f32 = 3.0
+priv const SCALE: f32 = 84.0 / MAX_RATIO
+priv const MAC_1: [f32; 10] = [1.202, 1.237, 1.132, 1.291, 1.338, 1.204, 1.184, 1.225, 1.098, 1.204]
+priv const MAC_ALL: [f32; 10] = [1.372, 1.707, 1.711, 1.525, 1.892, 1.865, 1.457, 1.776, 1.630, 1.707]
+priv const LINUX_1: [f32; 10] = [1.409, 1.484, 1.415, 1.559, 1.678, 1.550, 1.432, 1.527, 1.384, 1.484]
+priv const LINUX_ALL: [f32; 10] = [1.683, 2.361, 2.325, 1.947, 2.720, 2.749, 1.781, 2.493, 2.414, 2.361]
+priv const INK: ui.Color = ui.Color.srgb(15u8, 21u8, 29u8, 1.0)
+priv const LINE: ui.Color = ui.Color.srgb(49u8, 62u8, 76u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(245u8, 246u8, 241u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(167u8, 183u8, 195u8, 1.0)
+priv const MINT: ui.Color = ui.Color.srgb(97u8, 238u8, 190u8, 1.0)
+priv const GOLD: ui.Color = ui.Color.srgb(255u8, 179u8, 101u8, 1.0)
+priv fn box(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, r: f32 = 0.0) {
+    let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { fill: ink, radius: r })
+}
+
+priv fn label(mut v: ui.View<bloodshot.PreviewMsg>, mut s: bloodshot.Stage, key: str, text: str, x: f32, y: f32, size: f32, color: ui.Color, face: u8 = ui.FACE_MEDIUM) {
+    bloodshot.draw_text(mut v, mut s, key, text, bloodshot.TextSpec { x, y, size_pt: size, face, ink: color })
+}
+
+priv fn masthead(mut v: ui.View<bloodshot.PreviewMsg>, mut s: bloodshot.Stage) {
+    let logo: [f32; 7] = [7.0, 16.0, 28.0, 12.0, 21.0, 13.0, 6.0]
+    for i in 0..7 {
+        box(mut v, "mark$i", 42.0 + i.to_f32() * 5.0, 37.0 - logo[i] * 0.5, 3.0, logo[i], MINT, 1.5)
+    }
+    label(mut v, mut s, "brand", "Velvet MP3", 86.0, 23.0, 20.0, PAPER, ui.FACE_BOLD)
+    label(mut v, mut s, "edition", "BLOOD 0.0.30   /   RUST 0.1.1", 640.0, 27.0, 14.0, DIM, ui.FACE_MONO)
+    box(mut v, "rule", 42.0, 65.0, 876.0, 1.0, LINE)
+}
+
+
+priv fn ratio_text(ratio: f32) -> str {
+    let n = (ratio * 100.0 + 0.5001).to_u64()
+    "${n / 100}.${(n / 10) % 10}${n % 10}×"
+}
+
+@derive(Copy)
+pub struct Bench {}
+
+impl bloodshot.Painter for Bench {
+    fn draw(_r: Bench, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let style = v.style(ui.Style { bg: .Some(INK) })
+        v.stack("root", ui.Box { style, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            masthead(mut v, mut stage)
+            label(mut v, mut stage, "title", "Blood speedup over Rust", 40.0, 76.0, 31.0, PAPER, ui.FACE_BOLD)
+            label(mut v, mut stage, "unit", "1× = equal speed on the same machine", 599.0, 91.0, 16.0, DIM)
+            label(mut v, mut stage, "mac", MAC_MODEL, 245.0, 135.0, 18.0, PAPER, ui.FACE_BOLD)
+            label(mut v, mut stage, "pc", "Linux   /   Intel i7-13700K", 597.0, 135.0, 18.0, PAPER, ui.FACE_BOLD)
+            let clips = ["Music", "Voice", "Noise"]
+            let modes = ["CBR 128", "ABR 128", "VBR 2"]
+            let units = [ONE, MANY, "1T  ·  CPU cycles", "24T  ·  wall time"]
+            let data = [MAC_1, MAC_ALL, LINUX_1, LINUX_ALL]
+            for k in 0..4 {
+                let x = 245.0 + k.to_f32() * 168.0 + (k / 2).to_f32() * 16.0
+                let ink = if k % 2 == 0 { GOLD } else { MINT }
+                label(mut v, mut stage, "header$k", units[k], x, 164.0, 15.0, ink, ui.FACE_MEDIUM)
+                for i in 0..10 {
+                    let y = 205.0 + i.to_f32() * 27.0 + (i / 3).to_f32() * 6.0
+                    let d = data[k][i]
+                    let h = if i == 9 { 11.0 } else { 7.0 }
+                    box(mut v, "track$k-$i", x, y - h * 0.5, SCALE * MAX_RATIO, h, LINE, 1.0)
+                    box(mut v, "bar$k-$i", x, y - h * 0.5, SCALE * d, h, ink, 1.0)
+                    box(mut v, "ref$k-$i", x + SCALE - 1.0, y - h * 0.5, 2.0, h, INK)
+                    box(mut v, "tick$k-$i", x + SCALE - 0.5, y - h * 0.5 - 3.0, 1.0, 3.0, DIM)
+                    label(mut v, mut stage, "n$k-$i", ratio_text(d), x + 92.0, y - 12.0, 17.0, if i == 9 { ink } else { PAPER }, ui.FACE_MONO)
+                    if k == 0 {
+                        if i % 3 == 0 {
+                            if i != 0 { box(mut v, "divide$i", 42.0, y - 17.0, 876.0, 1.0, LINE) }
+                            let group = if i == 9 { "Median" } else { clips[i / 3] }
+                            label(mut v, mut stage, "group$i", group, 42.0, y - 12.0, 17.0, PAPER, ui.FACE_BOLD)
+                        }
+                        if i < 9 {
+                            label(mut v, mut stage, "m$i", modes[i % 3], 132.0, y - 11.0, 16.0, DIM, ui.FACE_MONO)
+                        }
+                    }
+                }
+            }
+            box(mut v, "foot", 42.0, 489.0, 876.0, 1.0, LINE)
+            label(mut v, mut stage, "method", NOTE, 42.0, 501.0, 15.0, DIM)
+        }
+    }
+}
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        let seq = bloodshot.Seq.new()
+        let _ = seq.beat("Results")
+        seq.seek(bloodshot.ms(1000))
+        let scene = bloodshot.Scene<Bench> {
+            title: "Velvet MP3 on macOS and Linux", duration_ns: bloodshot.ms(1000), tl: seq.compile_timeline()?
+            spec: bloodshot.CanvasSpec.hd1080p60(), rig: Bench {}, audio: []
+        }
+        bloodshot.run_scene_cli(scene, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln(e.detail); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { run(std.os.args()) }
+}

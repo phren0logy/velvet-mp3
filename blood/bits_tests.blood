@@ -1,0 +1,14 @@
+namespace velvet
+
+test "MP3 codes crossing a word boundary are padded on the right" {
+    let w = BitWriter.with_capacity(0)
+    w.put(5, 3)
+    w.put(0x12345678, 32)
+    w.put(0, 0)
+    w.put(3, 2)
+    assert w.len() == 37
+    w.align()
+    assert w.len() == 40
+    assert std.bytes.load_u32_be(w.bytes, 0) == 0xa2468acf
+    assert w.bytes[4] == 0x18
+}

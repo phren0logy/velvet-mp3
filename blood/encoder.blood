@@ -1,0 +1,376 @@
+namespace velvet
+
+@derive(Copy, Eq)
+pub enum EncodeError { Channels, SampleRate, Bitrate, Quality, Length, Finished }
+
+priv const VBR_KBPS: [f32; 10] = [238.0, 206.0, 177.0, 161.0, 143.0, 123.0, 107.0, 94.0, 81.0, 65.0]
+priv const VBR_PRICES: [f32; 10] = [0.001970, 0.003487, 0.006012, 0.008578, 0.012555, 0.019498, 0.029186, 0.040488, 0.066715, 0.131392]
+
+priv fn at_quality(table: [f32; 10], quality: f32) -> f32 {
+    let q = quality.clamp(0.0, 9.999)
+    let i = std.num.min(q.to_u64(), 8)
+    table[i] * p_pow(table[i + 1] / table[i], q - i.to_f32())
+}
+
+priv fn output_rate(input: u32, channels: u64, kbps: f32, vbr: bool) -> u32 {
+    let threshold: f32 = if channels == 2 { 80.0 } else { 48.0 }
+    if vbr && kbps <= threshold { return 32000 }
+    match input {
+        8000 | 16000 | 32000 => 32000,
+        11025 | 22050 | 44100 | 88200 | 176400 => 44100,
+        _ => 48000,
+    }
+}
+
+priv fn band_quiet(a: u64, b: u64, scale: u64, hz: f32) -> f32 {
+    let floor = std.f32.MAX
+    for i in a..b {
+        let line = i * scale + scale / 2
+        let k = ((line.to_f32() + 0.5) * hz / 1152.0).max(20.0) / 1000.0
+        floor = floor.min(db(quiet_db(k).min(90.0) - 104.0))
+    }
+    floor * (b - a).to_f32()
+}
+
+priv fn parameters(input: u32, channels: u64, settings: Settings) -> (Shared, Model) needs { std.tasks.Tasks } fails { EncodeError } {
+    let kbps = match settings.mode {
+        .Cbr(k) => {
+            let ok = false
+            for v in KBPS { if v == k { ok = true } }
+            if !ok { fail .Bitrate }
+            k.to_f32()
+        },
+        .Abr(k) => {
+            if k < 32 || k > 320 { fail .Bitrate }
+            k.to_f32()
+        },
+        .Vbr(q) => {
+            if !(q >= 0.0 && q < 10.0) { fail .Quality }
+            at_quality(VBR_KBPS, q) * channels.to_f32() / 2.0
+        },
+    }
+    let vbr = settings.mode is .Vbr(_)
+    let abr = settings.mode is .Abr(_)
+    let sample_rate = settings.output_rate ?? output_rate(input, channels, kbps, vbr)
+    let rate: u64 = match sample_rate {
+        44100 => 0, 48000 => 1, 32000 => 2, _ => { fail .SampleRate },
+    }
+    let hz = sample_rate.to_f32()
+    let tables = Tables.new(kbps, channels, hz, vbr)
+    let base = if settings.mode is .Vbr(q) {
+        at_quality(VBR_PRICES, q) * if sample_rate < std.num.min(input, 44100) { 0.62 } else { 1.0 }
+    } else { tables.base }
+    let prices = [DEAR; 42]
+    for i in 0..41 { prices[i] = base * p_pow(1.21, i.to_f32()) }
+    let quiet_long = [0.0f32; 22]
+    let quiet_short = [0.0f32; 13]
+    let short_to_long = [0u64; 13]
+    for b in 0..22 { quiet_long[b] = band_quiet(SFB_LONG[rate][b], SFB_LONG[rate][b + 1], 1, hz) }
+    for b in 0..13 {
+        let a = SFB_SHORT[rate][b]
+        let end = SFB_SHORT[rate][b + 1]
+        quiet_short[b] = band_quiet(a, end, 3, hz)
+        let line = (a + end) * 3 / 2
+        let j = 0u64
+        while SFB_LONG[rate][j + 1] <= line { j += 1 }
+        short_to_long[b] = j
+    }
+    let layouts = [
+        Layout.new(.Long, rate, tables.shape), Layout.new(.Start, rate, tables.shape),
+        Layout.new(.Short, rate, tables.shape), Layout.new(.Stop, rate, tables.shape),
+    ]
+    let hush = db(tables.shape.hush)
+    let threads = if settings.threads == 0 { std.tasks.Tasks.width() } else { settings.threads }
+    let shared = Shared { channels, threads, rate, hz, vbr, prices, layouts, tables,
+                          bank: Filterbank.new(), hush, quiet_long, quiet_short, short_to_long }
+    (shared, Model.new(rate, hz, channels, kbps, abr))
+}
+
+priv fn starting_level(mode: Mode, channels: u64, average: Average) -> u64 {
+    let k = match mode {
+        .Cbr(k) => k
+        .Abr(k) if average.target > 2.5 * average.least => k
+        _ => { return 0 }
+    }
+    let per_channel = k.to_u64() / channels
+    if per_channel <= 32 && mode is .Abr(_) { return 12 }
+    if per_channel <= 20 { return 18 }
+    if per_channel <= 32 { return 14 }
+    if per_channel <= 64 { return 8 }
+    if per_channel <= 96 { return 4 }
+    0
+}
+
+priv fn prepare(s: Shared, model: Model, mut listener: Listener, pcm: [Vec<f32>], n: u64, window: AnalysisWindow, most: u64) -> Vec<Analysis> needs { std.tasks.Tasks } {
+    let base_att = CENTRE - 576 - 960
+    let tail = std.mem.take(mut listener.tail)
+    let total_g = 2 * n + 2
+    let total_sb = (2 * n + 1) * s.channels
+    let attacks = Vec.with_capacity<bool>(total_g)
+    let sb = Vec.with_capacity<[[f32; 18]; 32]>(total_sb)
+    if s.threads <= 1 || total_g <= 8 {
+        for i in 0..total_g {
+            if i < 2 {
+                attacks.push(i < tail.len() && tail[i].attack)
+            } else {
+                let start = base_att + 576 * i
+                attacks.push(model.detect_attack(pcm[0][start..start + 1472], right(pcm, start, 1472)))
+            }
+            if i <= 2 * n {
+                let offset = BASE + i * 576
+                for ch in 0..s.channels {
+                    let out = [[0.0f32; 18]; 32]
+                    s.bank.subbands(pcm[ch][offset..offset + 1056], mut out)
+                    sb.push(out)
+                }
+            }
+        }
+    } else {
+        let step_g = 8u64
+        let groups_g = (total_g + step_g - 1) / step_g
+        let parts = std.tasks.for_n_bounded(groups_g, s.threads) { g =>
+            let lo = g * step_g
+            let hi = std.num.min(lo + step_g, total_g)
+            let c_att = [false; 8]
+            let c_sb = [[[0.0f32; 18]; 32]; 16]
+            for i in lo..hi {
+                let k = i - lo
+                c_att[k] = if i < 2 {
+                    i < tail.len() && tail[i].attack
+                } else {
+                    let start = base_att + 576 * i
+                    model.detect_attack(pcm[0][start..start + 1472], right(pcm, start, 1472))
+                }
+                if i <= 2 * n {
+                    let offset = BASE + i * 576
+                    for ch in 0..s.channels {
+                        s.bank.subbands(pcm[ch][offset..offset + 1056], mut c_sb[k * s.channels + ch])
+                    }
+                }
+            }
+            (c_att, c_sb)
+        }
+        for i in 0..total_g {
+            attacks.push(parts[i / step_g].0[i % step_g])
+            if i <= 2 * n {
+                let g_idx = i / step_g
+                let k = i % step_g
+                for ch in 0..s.channels {
+                    sb.push(parts[g_idx].1[k * s.channels + ch])
+                }
+            }
+        }
+    }
+    let masks = listen_with_attacks(s, model, mut listener, pcm, 0, n, attacks.view_of(), tail)
+    std.tasks.for_n_bounded(n, s.threads) { i =>
+        let start = i * 2 * s.channels
+        let a = analyze(s, sb[start..start + 3 * s.channels], masks[i], window)
+        if s.vbr {
+            let result = variable_level(s, a, s.prices[0], true, most)
+            a.ready = .Some(move result)
+            for g in mut a.granules { g.curves = [] }
+        }
+        a
+    }
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub frames: u64 = 0
+    pub kbps: f64 = 0.0
+    pub short_granules: u64 = 0
+    pub ms_frames: u64 = 0
+    pub distortion: f64 = 0.0
+}
+
+pub struct Summary {
+    pub header: Vec<u8>
+    pub stats: Stats
+}
+
+/// Bounded streaming encoder. The lookahead contains fully analyzed frames.
+/// The PCM buffer starts at the history needed by the first unanalyzed frame.
+pub struct Encoder {
+    priv shared: Shared
+    priv model: Model
+    priv listener: Listener
+    priv packer: Packer
+    priv average: Average
+    priv chunk: u64
+    priv look: u64
+    priv lowest: u64
+    priv abr_steady: bool = false
+    priv bias: f32 = 0.0
+    priv ahead: Vec<Analysis> = []
+    priv convert: Option<Resampler>
+    priv pcm: Vec<Vec<f32>>
+    priv samples: u64 = 0
+    priv bytes: u64 = 0
+    priv stats: Stats = Stats {}
+    priv end: Option<Summary> = .None
+    priv res_scratch: ReservoirScratch = ReservoirScratch {}
+}
+
+pub fn Encoder.new(rate: u32, channels: u64, settings: Settings) -> Encoder needs { std.tasks.Tasks } fails { EncodeError } {
+    if channels < 1 || channels > 2 { fail .Channels }
+    let ok = false
+    for r in INPUT_RATES { if rate == r { ok = true } }
+    if !ok { fail .SampleRate }
+    let (s, model) = parameters(rate, channels, settings)?
+    let hz = s.hz.to_u32()
+    let mode = settings.mode
+    let packer = Packer.new(mode, channels, s.rate, hz, s.tables.shape.lowpass)
+    let listener = Listener { state: PsyState.new() }
+    let chunk: u64 = if settings.live { 24 } else { 192 }
+    let look: u64 = if settings.live { 12 } else { 32 }
+    let target = if mode is .Abr(k) { k } else { 128u32 }
+    let average = Average.new(target, hz, channels)
+    let lowest = starting_level(mode, channels, average)
+    let convert: Option<Resampler> = if rate == hz { .None } else { .Some(Resampler.new(rate, hz, channels)) }
+    let pcm = Vec.filled(channels, Vec.filled(4096 + 576, 0.0f32))
+    Encoder { shared: move s, model, listener, packer, average, chunk, look,
+              lowest, convert, pcm }
+}
+
+pub fn Encoder.channels(e: Encoder) -> u64 { e.shared.channels }
+pub fn Encoder.sample_rate(e: Encoder) -> u32 { e.packer.sample_rate }
+
+priv fn process_chunk(mut e: Encoder, n: u64, known: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let fresh = known - e.ahead.len()
+    if fresh > 0 {
+        let window = analysis_window(e.shared, e.packer.mode, e.lowest, e.abr_steady)
+        let batch = prepare(e.shared, e.model, mut e.listener, e.pcm, fresh, window, e.packer.room(320, false))
+        e.ahead.append_move(move batch)
+        for channel in mut e.pcm {
+            let left = channel.len() - 1152 * fresh
+            std.slice.copy_within(mut channel, 0, 1152 * fresh, left)
+            channel.truncate(left)
+        }
+    }
+    let first = e.stats.frames
+    let levels = if e.packer.mode is .Cbr(k) {
+        constant(e.shared, e.packer, mut e.ahead, first, k, n, mut e.lowest, mut e.bias, mut e.res_scratch)
+    } else if e.shared.vbr {
+        let ready = Vec.with_capacity<Level>(n)
+        for i in 0..n {
+            if e.ahead[i].ready.take() is .Some(item) { ready.push(move item) } else { assert false }
+        }
+        ready
+    } else {
+        variable(mut e, n)
+    }
+    let bytes = e.packer.write_chunk_par(first, e.ahead, mut levels, e.shared.threads)
+    e.bytes += bytes
+    if e.packer.mode is .Abr(_) { e.average.book(bytes.to_f32() * 8.0, n) }
+    for i in 0..n {
+        if levels[i].ms { e.stats.ms_frames += 1 }
+        e.stats.distortion += levels[i].point.distortion.to_f64()
+        for b in e.ahead[i].blocks { if b == .Short { e.stats.short_granules += 1 } }
+    }
+    e.stats.frames += n
+    for i in n..known { e.ahead.swap(i - n, i) }
+    e.ahead.truncate(known - n)
+    e.packer.flush(mut out, false)
+}
+
+/// Append complete frames to out. Each vector contains one channel at full scale 1.
+pub fn Encoder.push(mut e: Encoder, pcm: [Vec<f32>], mut out: Vec<u8>) needs { std.tasks.Tasks } fails { EncodeError } {
+    if e.end.is_some() { fail .Finished }
+    if pcm.len() != e.channels() { fail .Channels }
+    if pcm.len() == 1 { return e.push_interleaved(pcm[0], mut out)? }
+    if pcm[0].len() != pcm[1].len() { fail .Length }
+    push_samples(mut e, pcm[0], pcm[1], 1, mut out)
+}
+
+/// Append samples in LRLR order for stereo or one sample at a time for mono.
+pub fn Encoder.push_interleaved(mut e: Encoder, pcm: [f32], mut out: Vec<u8>) needs { std.tasks.Tasks } fails { EncodeError } {
+    if e.end.is_some() { fail .Finished }
+    let channels = e.channels()
+    if pcm.len() % channels != 0 { fail .Length }
+    let right = if channels == 2 && !pcm.is_empty() { pcm[1..pcm.len()] } else { pcm[0..0] }
+    push_samples(mut e, pcm, right, channels, mut out)
+}
+
+priv fn append_pcm(mut dst: Vec<f32>, src: [f32], first: u64, end: u64, stride: u64) {
+    dst.reserve(end - first)
+    if stride == 1 {
+        for v in src[first..end] { dst.push(clean_sample(v)) }
+    } else {
+        for i in first..end { dst.push(clean_sample(src[2 * i])) }
+    }
+}
+
+priv fn process_ready(mut e: Encoder, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let known = e.chunk + e.look
+    while e.pcm[0].len() >= CENTRE + (known - e.ahead.len()) * 1152 + 512 {
+        process_chunk(mut e, e.chunk, known, mut out)
+    }
+}
+
+// Planar and interleaved input share borrowed channel views. Read directly
+// into the filter tiles or PCM history without staging a deinterleaved copy.
+priv fn push_samples(mut e: Encoder, left: [f32], right: [f32], stride: u64, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let len = left.len() / stride
+    let at = 0u64
+    let known = e.chunk + e.look
+    let conversion = e.convert.take()
+    while at < len {
+        let before = e.pcm[0].len()
+        let need = CENTRE + (known - e.ahead.len()) * 1152 + 512
+        let count = if conversion.is_some() { 16384u64 } else { need - before }
+        let end = std.num.min(at + count, len)
+        if conversion.take() is .Some(r) {
+            r.feed(left, right, stride, at, end, false, mut e.pcm)
+            conversion = .Some(move r)
+        } else {
+            append_pcm(mut e.pcm[0], left, at, end, stride)
+            if e.pcm.len() == 2 { append_pcm(mut e.pcm[1], right, at, end, stride) }
+        }
+        e.samples += e.pcm[0].len() - before
+        at = end
+        process_ready(mut e, mut out)
+    }
+    e.convert = move conversion
+    if e.stats.frames == 0 { e.packer.flush(mut out, false) }
+}
+
+/// Finish once. On seekable output replace the original header with summary.header.
+pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) -> Summary needs { std.tasks.Tasks } {
+    if e.end is .Some(done) { return done.clone() }
+    if e.convert.take() is .Some(r) {
+        let before = e.pcm[0].len()
+        r.feed([], [], 1, 0, 0, true, mut e.pcm)
+        e.samples += e.pcm[0].len() - before
+    }
+    let frames = (e.samples + DELAY + 1152) / 1152
+    while e.stats.frames < frames {
+        let left = frames - e.stats.frames
+        let known = std.num.min(e.chunk + e.look, left)
+        let need = CENTRE + (known - e.ahead.len()) * 1152 + 512
+        for channel in mut e.pcm {
+            channel.reserve(need.saturating_sub(channel.len()))
+            while channel.len() < need { channel.push(0.0) }
+        }
+        process_chunk(mut e, std.num.min(e.chunk, left), known, mut out)
+    }
+    e.packer.flush(mut out, true)
+    let header = e.packer.header(true, e.samples)
+    e.stats.kbps = (e.bytes + header.len()).to_f64() * 8.0 * e.sample_rate().to_f64() / (frames.to_f64() * 1152.0) / 1000.0
+    let done = Summary { header, stats: e.stats }
+    e.end = .Some(done.clone())
+    done
+}
+
+priv fn encode_file(pcm: [Vec<f32>], rate: u32, settings: Settings, seekable: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { EncodeError } {
+    let encoder = Encoder.new(rate, pcm.len(), settings)?
+    let out: Vec<u8> = []
+    encoder.push(pcm, mut out)?
+    let done = encoder.finish(mut out)
+    if seekable { out.copy_from_slice(0, done.header, 0, done.header.len()) }
+    out
+}
+
+/// Encode one or two planar channels at full scale 1.0, including the seek header.
+pub fn encode(pcm: [Vec<f32>], rate: u32, settings: Settings) -> Vec<u8> needs { std.tasks.Tasks } fails { EncodeError } {
+    encode_file(pcm, rate, settings, true)?
+}

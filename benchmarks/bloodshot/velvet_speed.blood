@@ -1,0 +1,159 @@
+/// Velvet MP3 benchmark. Copy into Bloodshot d38ad2d src/examples/flagship/
+/// and run ./scripts/bloodshot render velvet_speed target/velvet_speed.mp4.
+/// The two series are paired Rust/Blood ratios from tools/compare-blood.py,
+/// rounded for display. The race uses the individual medians, not the ratio.
+namespace bloodshot.velvet_speed
+
+priv const INK: ui.Color = ui.Color.srgb(15u8, 21u8, 29u8, 1.0)
+priv const LINE: ui.Color = ui.Color.srgb(49u8, 62u8, 76u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(245u8, 246u8, 241u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(167u8, 183u8, 195u8, 1.0)
+priv const MINT: ui.Color = ui.Color.srgb(97u8, 238u8, 190u8, 1.0)
+priv const GOLD: ui.Color = ui.Color.srgb(255u8, 179u8, 101u8, 1.0)
+priv const CUT: u64 = 5000000000
+priv const END: u64 = 12000000000
+
+// RMS envelope of the 30 s voice fixture, 7350 samples per bar, scaled to pt.
+priv const WAVE: [u8; 180] = [
+    64, 53, 3, 37, 63, 29, 11, 69, 66, 3, 43, 76, 37, 10, 60, 59, 3, 33,
+    70, 40, 10, 68, 74, 3, 34, 30, 3, 9, 8, 3, 3, 30, 75, 50, 8, 60,
+    74, 11, 23, 62, 41, 8, 48, 67, 15, 18, 79, 59, 7, 52, 71, 21, 14, 62,
+    50, 6, 11, 3, 3, 11, 75, 62, 3, 41, 69, 29, 11, 64, 60, 3, 44, 79,
+    41, 10, 64, 61, 3, 32, 62, 34, 10, 60, 68, 3, 34, 40, 3, 9, 8, 3,
+    3, 26, 63, 42, 8, 59, 77, 10, 25, 74, 50, 8, 49, 67, 17, 19, 70, 52,
+    7, 56, 80, 25, 15, 65, 50, 6, 11, 3, 3, 11, 71, 63, 3, 47, 77, 31,
+    11, 57, 52, 3, 37, 67, 35, 10, 70, 71, 3, 38, 73, 38, 10, 56, 61, 3,
+    34, 31, 3, 9, 8, 3, 3, 27, 66, 42, 8, 54, 69, 6, 27, 79, 56, 8,
+    54, 68, 16, 17, 60, 45, 7, 49, 73, 24, 14, 77, 60, 6, 11, 3, 3, 11,
+]
+
+priv fn box(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, r: f32 = 0.0) {
+    let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { fill: ink, radius: r })
+}
+
+priv fn label(mut v: ui.View<bloodshot.PreviewMsg>, mut s: bloodshot.Stage, key: str, text: str, x: f32, y: f32, size: f32, color: ui.Color, face: u8 = ui.FACE_MEDIUM) {
+    bloodshot.draw_text(mut v, mut s, key, text, bloodshot.TextSpec { x, y, size_pt: size, face, ink: color })
+}
+
+priv fn masthead(mut v: ui.View<bloodshot.PreviewMsg>, mut s: bloodshot.Stage) {
+    let logo: [f32; 7] = [7.0, 16.0, 28.0, 12.0, 21.0, 13.0, 6.0]
+    for i in 0..7 {
+        box(mut v, "mark$i", 42.0 + i.to_f32() * 5.0, 37.0 - logo[i] * 0.5, 3.0, logo[i], MINT, 1.5)
+    }
+    label(mut v, mut s, "brand", "Velvet MP3", 86.0, 23.0, 20.0, PAPER, ui.FACE_BOLD)
+    label(mut v, mut s, "edition", "BLOOD 0.0.30   /   RUST 0.1.1", 640.0, 27.0, 14.0, DIM, ui.FACE_MONO)
+    box(mut v, "rule", 42.0, 65.0, 876.0, 1.0, LINE)
+}
+
+priv fn race(mut v: ui.View<bloodshot.PreviewMsg>, mut s: bloodshot.Stage, t: u64) {
+    label(mut v, mut s, "hero", "Encoding 30 seconds of voice", 40.0, 82.0, 41.0, PAPER, ui.FACE_BOLD)
+    label(mut v, mut s, "format", "24 threads    /    ABR 128 kbps    /    Median elapsed time", 43.0, 146.0, 18.0, DIM)
+    let names = ["Blood", "Rust"]
+    let times = ["17.29 ms", "46.92 ms"]
+    let inks = [MINT, PAPER]
+    let duration: [u64; 2] = [1037400000, 2815200000]
+    for j in 0..2 {
+        let y = 252.0 + 124.0 * j.to_f32()
+        let p = bloodshot.ramp(t, bloodshot.ms(400), duration[j])
+        label(mut v, mut s, "name$j", names[j], 42.0, y - 18.0, 23.0, inks[j], ui.FACE_BOLD)
+        for i in 0..180 {
+            let h = WAVE[i].to_f32()
+            let q = std.num.clamp(p * 180.0 - i.to_f32(), 0.0, 1.0)
+            box(mut v, "sample$j-$i", 158.0 + 3.4 * i.to_f32(), y - h * 0.5, 2.25, h, bloodshot.mix_color(LINE, inks[j], q), 1.0)
+        }
+        let fade = bloodshot.ramp(t, bloodshot.ms(400) + duration[j], bloodshot.ms(180))
+        label(mut v, mut s, "time$j", times[j], 793.0, y - 17.0, 22.0, bloodshot.mix_color(DIM, inks[j], fade), ui.FACE_BOLD)
+    }
+    box(mut v, "divider", 42.0, 453.0, 876.0, 1.0, LINE)
+    label(mut v, mut s, "scale", "Playback slowed 60×", 42.0, 477.0, 17.0, DIM)
+    label(mut v, mut s, "saving", "29.63 ms saved per clip", 643.0, 471.0, 23.0, MINT, ui.FACE_BOLD)
+}
+
+priv fn results(mut v: ui.View<bloodshot.PreviewMsg>, mut s: bloodshot.Stage, t: u64) {
+    let clips = ["Music", "Voice", "Noise"]
+    let modes = ["CBR 128", "ABR 128", "VBR 2"]
+    let cycles: [f32; 9] = [1.409, 1.484, 1.415, 1.559, 1.678, 1.550, 1.432, 1.527, 1.384]
+    let wall: [f32; 9] = [1.683, 2.361, 2.325, 1.947, 2.720, 2.749, 1.781, 2.493, 2.414]
+    let a = ["1.409", "1.484", "1.415", "1.559", "1.678", "1.550", "1.432", "1.527", "1.384"]
+    let b = ["1.683", "2.361", "2.325", "1.947", "2.720", "2.749", "1.781", "2.493", "2.414"]
+    label(mut v, mut s, "title", "Blood speedup", 40.0, 79.0, 36.0, PAPER, ui.FACE_BOLD)
+    label(mut v, mut s, "base", "Rust baseline = 1×", 43.0, 132.0, 17.0, DIM)
+    label(mut v, mut s, "single", "1.48×", 476.0, 77.0, 38.0, GOLD, ui.FACE_BOLD)
+    label(mut v, mut s, "single-unit", "1 thread · CPU cycles", 478.0, 134.0, 16.0, PAPER)
+    label(mut v, mut s, "parallel", "2.36×", 712.0, 77.0, 38.0, MINT, ui.FACE_BOLD)
+    label(mut v, mut s, "parallel-unit", "24 threads · wall time", 714.0, 134.0, 16.0, PAPER)
+    let ticks = ["1×", "1.5×", "2×", "2.5×", "3×"]
+    for k in 0..5 {
+        let x = 254.0 + 110.0 * k.to_f32()
+        box(mut v, "grid$k", x, 205.0, 1.0, 266.0, LINE)
+        label(mut v, mut s, "tick$k", ticks[k], x - (if k % 2 == 0 { 8.0 } else { 17.0 }), 179.0, 14.0, DIM, ui.FACE_MONO)
+    }
+    label(mut v, mut s, "clip", "CLIP", 42.0, 179.0, 14.0, DIM, ui.FACE_MONO)
+    label(mut v, mut s, "mode", "MODE", 132.0, 179.0, 14.0, DIM, ui.FACE_MONO)
+    label(mut v, mut s, "first", "1 THREAD", 738.0, 179.0, 14.0, GOLD, ui.FACE_MONO)
+    label(mut v, mut s, "second", "24 THREADS", 830.0, 179.0, 14.0, MINT, ui.FACE_MONO)
+    for i in 0..9 {
+        let y = 219.0 + i.to_f32() * 28.0 + (i / 3).to_f32() * 7.0
+        if i % 3 == 0 {
+            label(mut v, mut s, "source$i", clips[i / 3], 42.0, y - 12.0, 17.0, PAPER, ui.FACE_BOLD)
+            if i > 0 { box(mut v, "group$i", 42.0, y - 18.0, 876.0, 1.0, LINE) }
+        }
+        label(mut v, mut s, "setting$i", modes[i % 3], 132.0, y - 11.0, 16.0, DIM, ui.FACE_MONO)
+        let u = 1.0 - bloodshot.ramp(t, bloodshot.ms(i * 85), bloodshot.ms(940))
+        let f = 1.0 - u * u * u
+        let x1 = 254.0 + 220.0 * (cycles[i] - 1.0) * f
+        let x2 = 254.0 + 220.0 * (wall[i] - 1.0) * f
+        box(mut v, "link$i", x1, y - 1.0, x2 - x1 + 1.0, 2.0, DIM)
+        box(mut v, "one$i", x1 - 5.5, y - 5.5, 11.0, 11.0, GOLD, 5.5)
+        box(mut v, "many$i", x2 - 5.5, y - 5.5, 11.0, 11.0, MINT, 2.0)
+        label(mut v, mut s, "cpu$i", "${a[i]}×", 742.0, y - 12.0, 17.0, GOLD, ui.FACE_MONO)
+        label(mut v, mut s, "wall$i", "${b[i]}×", 841.0, y - 12.0, 17.0, MINT, ui.FACE_MONO)
+    }
+    box(mut v, "foot", 42.0, 483.0, 876.0, 1.0, LINE)
+    label(mut v, mut s, "method", "Medians across 9 workloads   /   6 paired runs each   /   Shared Intel i7-13700K", 42.0, 497.0, 15.0, DIM)
+}
+
+@derive(Copy)
+pub struct Bench {}
+
+impl bloodshot.Painter for Bench {
+    fn draw(_r: Bench, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let style = v.style(ui.Style { bg: .Some(INK) })
+        v.stack("root", ui.Box { style, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            masthead(mut v, mut stage)
+            if sample.t_ns < CUT {
+                race(mut v, mut stage, sample.t_ns)
+            } else {
+                results(mut v, mut stage, sample.t_ns - CUT)
+            }
+        }
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        let seq = bloodshot.Seq.new()
+        let _ = seq.beat("Voice")
+        seq.seek(CUT)
+        let _ = seq.beat("All workloads")
+        seq.seek(END)
+        let scene = bloodshot.Scene<Bench> {
+            title: "Velvet MP3", duration_ns: END, tl: seq.compile_timeline()?
+            spec: bloodshot.CanvasSpec.hd1080p60(), rig: Bench {}, audio: []
+            cuts: [CUT], holds: [bloodshot.Span.new(bloodshot.ms(3540), CUT), bloodshot.Span.new(bloodshot.ms(6620), END)]
+        }
+        bloodshot.run_scene_cli(scene, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln(e.detail); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { run(std.os.args()) }
+}

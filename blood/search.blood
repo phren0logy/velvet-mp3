@@ -1,0 +1,470 @@
+namespace velvet
+
+// A complete gain configuration, before choosing each band's scalefactor.
+@derive(Copy)
+priv struct Pick {
+    cost: f32 = std.f32.MAX
+    at: u64 = 0
+    scale: u8 = 0
+    pre: bool = false
+    compress: u64 = 0
+    sub: [u8; 3] = [0; 3]
+}
+
+priv fn nothing(g: Granule) -> Choice {
+    let d: f32 = 0.0
+    for b in 0..g.curves.len() { d += g.curves[b].d[STEPS - 1] }
+    Choice { gain: UNITY.to_u8(), distortion: std.f32.min(d, 1e30) }
+}
+
+priv fn fit(g: Granule, t: Tables, price: f32, full: bool) -> Choice {
+    let c = Choice {}
+    let state = [(0.0f32, 0.0f32); 39]
+    let d_band = [0.0f32; 39]
+    let p = price
+    let step: f32 = 1.05
+    // Raise the price in ever larger steps until the actual coding fits.
+    loop {
+        if !(p < 1e30) {
+            c = nothing(g)
+            break
+        }
+        let found = if g.layout.block == .Short {
+            search_short(g.curves, p, mut c)
+        } else {
+            search_long(g.curves, p, mut c)
+        }
+        if found {
+            finish_quant(g, t, mut c, p, full, mut state, mut d_band)
+        } else {
+            c = Choice {}
+        }
+        if c.distortion.is_finite() { break }
+        p *= step
+        step *= 1.05
+        state = [(0.0, 0.0); 39]
+        d_band = [0.0; 39]
+    }
+    c
+}
+
+@inline(always)
+priv fn search_cost8(c: Curve, i: u64, price: f32) -> simd<f32, 8> {
+    std.simd.f32x8.load_slice(c.d, i) + std.simd.f32x8.splat(price) * std.simd.f32x8.load_slice(c.r, i)
+}
+
+// Coarser exponents win ties. Keep the largest index attaining the minimum
+// across lanes too, before visiting any remaining finer exponents.
+@overflow(wrap)
+priv fn search_exponent(c: Curve, price: f32) -> i32 {
+    if c.best_price == price { return c.best_e }
+    if c.first == STEPS - 1 { return c.zero }
+    let k = STEPS - 1
+    let best = c.d[k] + price * c.r[k]
+    let end = k
+    if end >= c.first + 7 {
+        let costs = std.simd.f32x8.splat(best)
+        let indices = std.simd.u32x8.splat(k.to_u32())
+        let lanes = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+        // Overlap the final vector with its neighbor, so every lane
+        // contains a valid step without a scalar tail or a mask.
+        while end > c.first {
+            end = std.num.max(end.saturating_sub(8), c.first)
+            let v = search_cost8(c, end, price)
+            let better = v < costs
+            indices = std.simd.u32x8.select(better, lanes + std.simd.u32x8.splat(end.to_u32()), indices)
+            costs = std.simd.f32x8.select(better, v, costs)
+        }
+        best = search_min8(costs)
+        if best.is_nan() { return c.zero }
+        let tied = costs == std.simd.f32x8.splat(best)
+        k = std.simd.u32x8.select(tied, indices, std.simd.u32x8.splat(0)).reduce_max().to_u64()
+    }
+    while end > c.first {
+        end -= 1
+        let v = c.d[end] + price * c.r[end]
+        if v < best {
+            best = v
+            k = end
+        }
+    }
+    c.zero - (STEPS - 1 - k).to_i32()
+}
+
+// A row runs from coarse to fine. Extend the empty end with a constant,
+// copy the measured part in reverse, then advance one slope at a time.
+@overflow(wrap)
+priv fn search_row(c: Curve, price: f32, top: i32, mut row: [f32]) {
+    let diff = top - c.zero
+    let slope = price * c.width * 0.1875
+    let i: u64 = 0
+    let end = STEPS
+    if diff > 0 {
+        let ahead = std.num.min(diff.to_u64(), row.len())
+        let empty = c.d[STEPS - 1] + price * c.r[STEPS - 1]
+        while i < ahead {
+            row[i] = empty
+            i += 1
+        }
+    } else {
+        let skip = (-diff).to_u64()
+        if skip >= STEPS - c.first {
+            let extra = skip - (STEPS - 1 - c.first)
+            row[0] = (c.d[c.first] + price * c.r[c.first]) + extra.to_f32() * slope
+            i = 1
+            end = c.first
+        } else {
+            end -= skip
+        }
+    }
+    let known = std.num.min(i + end - c.first, row.len())
+    if i + 8 <= known {
+        while i < known {
+            // Overlap the last load with the preceding one. The
+            // overlapping costs are identical on both stores.
+            let take = std.num.min(known - i, 8)
+            end -= take
+            i += take
+            let rev = lanes_reverse(search_cost8(c, end, price))
+            std.simd.f32x8.store_slice(rev, mut row, i - 8)
+        }
+    } else {
+        while i < known {
+            end -= 1
+            row[i] = c.d[end] + price * c.r[end]
+            i += 1
+        }
+    }
+    // In the extrapolated tail every further step costs at least as
+    // much as the last. For each legal start, only its first reachable
+    // tail step can win. Fill up to the largest start and one stride
+    // past the known steps. Remaining candidates stay at +infinity.
+    let last = row[i - 1]
+    // Short windows can start at any of 64 gains. The largest
+    // long-block start is gain 15 plus up to 3 * 4 for the preflag.
+    let starts: u64 = if row.len() >= 64 { 64 } else { 16 + 3 * 4 }
+    let limit = std.num.min(row.len(), std.num.max(starts, i + 3))
+    while i < limit {
+        last += slope
+        row[i] = last
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_choose(p: Pick, top: i32, mut c: Choice) {
+    c.gain = (top + UNITY - p.at.to_i32()).to_u8()
+    c.scale = p.scale
+    c.preflag = p.pre
+    c.compress = p.compress.to_u8()
+    c.subblock = p.sub
+    c.sf = [0; 39]
+}
+
+// Recover scalefactors only for the winning gain and bit widths.
+@inline(always) @overflow(wrap)
+priv fn best_sf(cost: [f32], at: u64, shift: u64, width: u8) -> u8 {
+    let best = std.f32.MAX
+    let sf: u8 = 0
+    let count: u64 = 1 << width.to_u64()
+    for i in 0..count {
+        let v = cost[at + i * shift]
+        if v < best {
+            best = v
+            sf = i.to_u8()
+        }
+    }
+    sf
+}
+
+// Minima over 2, 4, 8, 16 possible scalefactors. Two adjacent windows
+// of half the size give the next minimum. All lanes represent different
+// gains, so an entire band can be added without reassociating the sums.
+@inline(always) @overflow(wrap)
+priv fn search_pairs(row: [f32], mut m: [f32], shift: u64, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let a = std.simd.f32x8.load_slice(row, i)
+        let b = std.simd.f32x8.load_slice(row, i + shift)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(b, a), mut m, i)
+        i += 8
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_double(mut m: [f32], by: u64, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        let a = std.simd.f32x8.load_slice(m, i)
+        let b = std.simd.f32x8.load_slice(m, i + by)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(b, a), mut m, i)
+        i += 8
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_add16(mut sum: [simd<f32, 8>; 2], m: [f32], offset: u64) {
+    sum[0] += std.simd.f32x8.load_slice(m, offset)
+    sum[1] += std.simd.f32x8.load_slice(m, offset + 8)
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_low(row: [f32; 80], shift: u64, mut sum: [[simd<f32, 8>; 2]; 5]) {
+    let m = [0.0f32; 72]
+    search_add16(mut sum[0], row, 0)
+    search_pairs(row, mut m, shift, 16 + 14 * shift)
+    search_add16(mut sum[1], m, 0)
+    search_double(mut m, 2 * shift, 16 + 12 * shift)
+    search_add16(mut sum[2], m, 0)
+    search_double(mut m, 4 * shift, 16 + 8 * shift)
+    search_add16(mut sum[3], m, 0)
+    search_double(mut m, 8 * shift, 16)
+    search_add16(mut sum[4], m, 0)
+}
+
+// Both preflag settings share each minimum table. PRETAB adds at most
+// three scalefactor steps to the window needed at a given width.
+@inline(always) @overflow(wrap)
+priv fn search_high(row: [f32; 80], shift: u64, pre: u64, mut sum: [[[simd<f32, 8>; 2]; 4]; 2]) {
+    let m = [0.0f32; 56]
+    search_add16(mut sum[0][0], row, 0)
+    search_add16(mut sum[1][0], row, pre)
+    search_pairs(row, mut m, shift, 16 + 9 * shift)
+    search_add16(mut sum[0][1], m, 0)
+    search_add16(mut sum[1][1], m, pre)
+    search_double(mut m, 2 * shift, 16 + 7 * shift)
+    search_add16(mut sum[0][2], m, 0)
+    search_add16(mut sum[1][2], m, pre)
+    search_double(mut m, 4 * shift, 16 + 3 * shift)
+    search_add16(mut sum[0][3], m, 0)
+    search_add16(mut sum[1][3], m, pre)
+}
+
+// Reduce as a tree to keep the chain of dependent comparisons short.
+@inline(always)
+priv fn search_min8(v: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x4.from_array([v.lane(0), v.lane(1), v.lane(2), v.lane(3)])
+    let b = std.simd.f32x4.from_array([v.lane(4), v.lane(5), v.lane(6), v.lane(7)])
+    let m = std.simd.f32x4.min(b, a)
+    let x = if m.lane(1) < m.lane(0) { m.lane(1) } else { m.lane(0) }
+    let y = if m.lane(3) < m.lane(2) { m.lane(3) } else { m.lane(2) }
+    if y < x { y } else { x }
+}
+
+// For each high-band width, SLEN admits a small set of low-band
+// widths. Find the lowest cost across the legal subsets first. Recover
+// the first matching compression and gain in SLEN order, so rounded
+// ties are resolved in exactly the same way as a full enumeration.
+@inline(always)
+priv fn search_min_cost(low: [[simd<f32, 8>; 2]; 5], high: [[simd<f32, 8>; 2]; 4], i: u64) -> simd<f32, 8> {
+    let a = std.simd.f32x8.min(low[3][i], low[0][i])
+    let b = std.simd.f32x8.min(std.simd.f32x8.min(low[2][i], low[1][i]), a)
+    let c = std.simd.f32x8.min(low[4][i], b)
+    let d = std.simd.f32x8.min(high[3][i], high[2][i])
+    let ab = std.simd.f32x8.min(a + high[0][i], b + high[1][i])
+    std.simd.f32x8.min(ab, c + d)
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_long_pick(low: [[simd<f32, 8>; 2]; 5], high: [[simd<f32, 8>; 2]; 4],
+                         gains: u64, scale: u8, pre: bool, mut best: Pick) {
+    let lo = search_min_cost(low, high, 0)
+    let hi = search_min_cost(low, high, 1)
+    let cost = if gains == 16 {
+        search_min8(std.simd.f32x8.min(hi, lo))
+    } else {
+        let m = std.f32.MAX
+        for i in 0..gains {
+            let v = if i < 8 { lo.lane(i) } else { hi.lane(i - 8) }
+            if v < m { m = v }
+        }
+        m
+    }
+    if !(cost < best.cost) { return }
+    let value = x8(cost)
+    for k in 0..16 {
+        let a = SLEN[k][0].to_u64()
+        let b = SLEN[k][1].to_u64()
+        let x = (low[a][0] + high[b][0] == value).bitmask()
+        let y = (low[a][1] + high[b][1] == value).bitmask()
+        let mask = (x | (y << 8)) & ((1u32 << gains.to_u32()) - 1)
+        if mask != 0 {
+            best = Pick { cost, at: mask.trailing_zeros().to_u64(), scale, pre, compress: k }
+            return
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_long_scale(cost: [[f32; 80]; 22], price: f32, scale: u8, gains: u64, mut best: Pick) {
+    let shift: u64 = 2 << scale.to_u64()
+    // Band 21 has no scalefactor. It starts every low-band sum.
+    let low = [[std.simd.f32x8.load_slice(cost[21], 0), std.simd.f32x8.load_slice(cost[21], 8)]; 5]
+    for b in 0..11 { search_low(cost[b], shift, mut low) }
+    for n in 0..5 {
+        let bits = std.simd.f32x8.splat(price * (11 * n).to_f32())
+        low[n][0] += bits
+        low[n][1] += bits
+    }
+    let high = [[[std.simd.f32x8.splat(0.0); 2]; 4]; 2]
+    for b in 11..21 { search_high(cost[b], shift, PRETAB[b].to_u64() * shift, mut high) }
+    for pre in 0..2 {
+        for n in 0..4 {
+            let bits = std.simd.f32x8.splat(price * (10 * n).to_f32())
+            high[pre][n][0] += bits
+            high[pre][n][1] += bits
+        }
+        search_long_pick(low, high[pre], gains, scale, pre == 1, mut best)
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn search_long(curves: [Curve], price: f32, mut c: Choice) -> bool {
+    let top = -UNITY
+    let top_e = -UNITY
+    let min_coded = 255 - UNITY
+    for b in 0..22 {
+        let curve: view Curve = curves[b]
+        top = std.num.max(top, curve.zero)
+        let e = search_exponent(curve, price)
+        top_e = std.num.max(top_e, e)
+        if e < curve.zero { min_coded = std.num.min(min_coded, e) }
+    }
+    // Center the 16 gains on the highest optimum. Skip the coarse scale
+    // if the coded bands are already close enough to it.
+    top = std.num.min(std.num.min(top, 255 - UNITY), top_e + 4)
+    let gains = std.num.clamp(top + UNITY + 1, 1, 16).to_u64()
+    let wide = top - min_coded > 24
+    let low_len: u64 = if wide { 76 } else { 46 }
+    let high_len: u64 = if wide { 56 } else { 36 }
+    let cost = [[std.f32.INFINITY; 80]; 22]
+    for b in 0..22 {
+        let n = if b < 11 { low_len } else if b < 21 { high_len } else { 16 }
+        let curve: view Curve = curves[b]
+        search_row(curve, price, top, mut cost[b][0..n])
+    }
+    let best = Pick {}
+    search_long_scale(cost, price, 0, gains, mut best)
+    if wide { search_long_scale(cost, price, 1, gains, mut best) }
+    if !(best.cost < std.f32.MAX) { return false }
+    search_choose(best, top, mut c)
+    let shift: u64 = 2 << best.scale.to_u64()
+    for b in 0..21 {
+        let at = best.at + (if best.pre { PRETAB[b].to_u64() * shift } else { 0 })
+        let width = SLEN[best.compress][if b < 11 { 0 } else { 1 }]
+        c.sf[b] = best_sf(cost[b], at, shift, width)
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_add64(mut sum: [simd<f32, 8>; 8], m: [f32]) {
+    for i in 0..8 { sum[i] += std.simd.f32x8.load_slice(m, 8 * i) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_short_band(row: [f32; 128], shift: u64, low: bool, mut sum: [[simd<f32, 8>; 8]; 5]) {
+    let m = [0.0f32; 120]
+    let extra: u64 = if low { 8 * shift } else { 0 }
+    search_add64(mut sum[0], row)
+    search_pairs(row, mut m, shift, 64 + extra + 6 * shift)
+    search_add64(mut sum[1], m)
+    search_double(mut m, 2 * shift, 64 + extra + 4 * shift)
+    search_add64(mut sum[2], m)
+    search_double(mut m, 4 * shift, 64 + extra)
+    search_add64(mut sum[3], m)
+    if low {
+        search_double(mut m, 8 * shift, 64)
+        search_add64(mut sum[4], m)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_short_pick(total: [simd<f32, 8>; 8], gains: u64, scale: u8, k: u64, mut best: Pick) {
+    let least = std.simd.f32x8.splat(std.f32.MAX)
+    for i in 0..(gains / 8) { least = std.simd.f32x8.min(total[i], least) }
+    let m = search_min8(least)
+    for i in (gains / 8 * 8)..gains {
+        let v = total[i / 8].lane(i % 8)
+        if v < m { m = v }
+    }
+    if m < best.cost {
+        for i in 0..8 {
+            let mask = (total[i] == std.simd.f32x8.splat(m)).bitmask()
+            if mask != 0 {
+                best = Pick { cost: m, at: 8 * i + mask.trailing_zeros().to_u64(), scale, compress: k }
+                break
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn search_short_scale(cost: [[f32; 128]; 39], price: f32, scale: u8, gains: u64, mut best: Pick) {
+    let shift: u64 = 2 << scale.to_u64()
+    let sum = [[[[std.simd.f32x8.splat(0.0); 8]; 5]; 2]; 3]
+    for w in 0..3 {
+        for b in 0..6 { search_short_band(cost[b * 3 + w], shift, true, mut sum[w][0]) }
+        for b in 6..12 { search_short_band(cost[b * 3 + w], shift, false, mut sum[w][1]) }
+    }
+    let limit = best.cost
+    for k in 0..16 {
+        let a = SLEN[k][0].to_u64()
+        let b = SLEN[k][1].to_u64()
+        let total = [std.simd.f32x8.splat(price * (18 * (a + b)).to_f32()); 8]
+        for w in 0..3 {
+            // Each increment of subblock_gain advances exactly eight
+            // positions. A suffix minimum per lane covers all legal gains.
+            let m = std.simd.f32x8.splat(std.f32.INFINITY)
+            for rev in 0..8 {
+                let i = 7 - rev
+                let v = sum[w][0][a][i] + sum[w][1][b][i] + std.simd.f32x8.load_slice(cost[36 + w], 8 * i)
+                m = std.simd.f32x8.min(m, v)
+                total[i] += m
+            }
+        }
+        search_short_pick(total, gains, scale, k, mut best)
+    }
+    if best.cost < limit {
+        let a = SLEN[best.compress][0].to_u64()
+        let b = SLEN[best.compress][1].to_u64()
+        for w in 0..3 {
+            let m = std.f32.INFINITY
+            for sub in 0..8 {
+                let i = best.at + 8 * sub
+                if i >= 64 { break }
+                let v = sum[w][0][a][i / 8].lane(i % 8) + sum[w][1][b][i / 8].lane(i % 8) + cost[36 + w][i]
+                if v < m {
+                    m = v
+                    best.sub[w] = sub.to_u8()
+                }
+            }
+        }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn search_short(curves: [Curve], price: f32, mut c: Choice) -> bool {
+    let top = -UNITY
+    for b in 0..39 { top = std.num.max(top, curves[b].zero) }
+    top = std.num.min(top, 255 - UNITY)
+    let gains = std.num.min(top + UNITY + 1, 64).to_u64()
+    let cost = [[std.f32.INFINITY; 128]; 39]
+    for b in 0..39 {
+        let n: u64 = if b < 18 { 124 } else if b < 36 { 92 } else { 64 }
+        let curve: view Curve = curves[b]
+        search_row(curve, price, top, mut cost[b][0..n])
+    }
+    let best = Pick {}
+    search_short_scale(cost, price, 0, gains, mut best)
+    search_short_scale(cost, price, 1, gains, mut best)
+    if !(best.cost < std.f32.MAX) { return false }
+    search_choose(best, top, mut c)
+    let shift: u64 = 2 << best.scale.to_u64()
+    for b in 0..36 {
+        let at = best.at + 8 * best.sub[b % 3].to_u64()
+        let width = SLEN[best.compress][if b < 18 { 0 } else { 1 }]
+        c.sf[b] = best_sf(cost[b], at, shift, width)
+    }
+    true
+}

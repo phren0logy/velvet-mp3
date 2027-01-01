@@ -1,0 +1,47 @@
+namespace velvet
+
+// MPEG main data and side information put the most significant bit first.
+// A single word flush leaves fewer than 32 bits pending at all times.
+priv struct BitWriter {
+    bytes: Vec<u8>
+    acc: u64 = 0
+    n: u32 = 0
+}
+
+pub fn BitWriter.with_capacity(n: u64) -> BitWriter {
+    BitWriter { bytes: Vec.with_capacity(n) }
+}
+
+@inline(always) @overflow(wrap)
+pub fn BitWriter.put(mut w: BitWriter, value: u32, bits: u32) {
+    w.acc = (w.acc << bits.to_u64()) | value.to_u64()
+    w.n += bits
+    if w.n >= 32 {
+        w.n -= 32
+        w.bytes.push_u32_be((w.acc >> w.n.to_u64()).to_u32())
+    }
+}
+
+pub fn BitWriter.state(w: BitWriter) -> (u64, u32) {
+    (w.acc, w.n)
+}
+
+pub fn BitWriter.set_state(mut w: BitWriter, acc: u64, n: u32) {
+    w.acc = acc
+    w.n = n
+}
+
+pub fn BitWriter.len(w: BitWriter) -> u64 {
+    w.bytes.len() * 8 + w.n.to_u64()
+}
+
+pub fn BitWriter.align(mut w: BitWriter) {
+    while w.n >= 8 {
+        w.n -= 8
+        w.bytes.push_byte((w.acc >> w.n.to_u64()).to_u8())
+    }
+    if w.n != 0 {
+        w.bytes.push_byte((w.acc << (8 - w.n.to_u64())).to_u8())
+        w.n = 0
+    }
+}

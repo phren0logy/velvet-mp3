@@ -1,0 +1,170 @@
+namespace velvet
+
+priv fn psy_test_noise(mut s: u32) -> f32 {
+    s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+    ((s >> 16).to_f32() - 32768.0) / 32768.0
+}
+
+// The samples around the centre of granule `g`, or none if there is no such channel.
+priv fn psy_test_cut(x: [f32], g: u64, before: u64, after: u64) -> [f32] {
+    if x.len() == 0 { return x }
+    let at = 2048 + 576 * g
+    x[at - before..at + after]
+}
+
+priv fn psy_test_windows(m: Model, l: [f32], r: [f32], n: u64) -> Vec<Windows> {
+    let out: Vec<Windows> = []
+    for g in 0..n {
+        let x = psy_test_cut(l, g, SHORT_BEFORE, SHORT_AFTER)
+        let y = psy_test_cut(r, g, SHORT_BEFORE, SHORT_AFTER)
+        out.push(m.short(x, y, g % 4 != 0, m.detect_attack(x, y)))
+    }
+    out
+}
+
+priv fn psy_test_add(mut h: u64, x: u32) { h = (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+
+// FNV-1a over the bits of everything the model says about a signal.
+priv fn psy_test_hash(rate: u64, hz: f32, kbps: f32, l: [f32], r: [f32]) -> u64 {
+    let m = Model.new(rate, hz, if r.len() == 0 { 1 } else { 2 }, kbps, false)
+    let w = psy_test_windows(m, l, r, 14)
+    let s = PsyState.new()
+    let h: u64 = 0xcbf29ce484222325
+    for g in 1..13 {
+        let block = m.block(mut s, w[g].attack, w[g + 1].attack)
+        let q = m.granule(psy_test_cut(l, g, LONG_BEFORE, LONG_AFTER), psy_test_cut(r, g, LONG_BEFORE, LONG_AFTER), w[g - 1..g + 2], block is .Short)
+        psy_test_add(mut h, match block { .Long => 0, .Start => 1, .Short => 2, .Stop => 3 })
+        psy_test_add(mut h, q.loud.to_bits())
+        psy_test_add(mut h, m.quiet(mut s, q.loud).to_bits())
+        for c in 0..4 {
+            for b in 0..22 {
+                psy_test_add(mut h, q.energy_long[c][b].to_bits())
+                psy_test_add(mut h, q.allowed_long[c][b].to_bits())
+            }
+            for b in 0..13 {
+                for k in 0..3 {
+                    psy_test_add(mut h, q.energy_short[c][b][k].to_bits())
+                    psy_test_add(mut h, q.allowed_short[c][b][k].to_bits())
+                }
+            }
+        }
+    }
+    h
+}
+
+// The hashes come from Velvet MP3 0.1.1 (1a25401).
+test "the model gives the same bits as the Rust version" {
+    let s: u32 = 1
+    let l: Vec<f32> = []
+    let r: Vec<f32> = []
+    for i in 0..4096 + 576 * 14 {
+        let a = psy_test_noise(mut s)
+        let b = psy_test_noise(mut s)
+        let g = if i % 3000 < 200 { 1.0f32 } else if i < 4000 { 0.25 } else { 0.001953125 }
+        l.push(g * a)
+        r.push(if i < 6000 { g * b } else { 0.5 * g * a })
+    }
+    assert psy_test_hash(0, 44100.0, 64.0, l, r[0..0]) == 0xd4129f50539990b3
+    assert psy_test_hash(0, 44100.0, 192.0, l, r) == 0xa31356c515a679bf
+    assert psy_test_hash(1, 48000.0, 96.0, l, r) == 0x66fe685afcd463e4
+    assert psy_test_hash(2, 32000.0, 320.0, l, r) == 0x5661bfff9889257a
+    assert psy_test_hash(2, 32000.0, 32.0, l, r[0..0]) == 0xc287920511a21a70
+}
+
+test "pulse protection follows the budget per channel" {
+    assert Model.new(0, 44100.0, 2, 96.0, false).pulse_protection == 0.0
+    let middle = Model.new(0, 44100.0, 2, 112.0, false).pulse_protection
+    assert middle > 0.0 && middle < 1.0
+    assert Model.new(0, 44100.0, 2, 128.0, false).pulse_protection == 1.0
+    assert Model.new(0, 44100.0, 1, 64.0, false).pulse_protection == 1.0
+    assert Model.new(0, 44100.0, 2, 192.0, true).pulse_protection == 0.0
+}
+
+test "pulse protection needs sound on both sides" {
+    let x = [0.0f32; 2048]
+    assert psy_pulse_gaps(x, x[0..0]).depth == 0.0
+    for i in 960..2048 { x[i] = if i % 2 == 0 { 0.25 } else { -0.25 } }
+    assert psy_pulse_gaps(x, x[0..0]).depth == 0.0
+    for i in 0..576 { x[i] = if i % 2 == 0 { 0.25 } else { -0.25 } }
+    let gaps = psy_pulse_gaps(x, x[0..0])
+    assert gaps.depth == 1.0
+    assert gaps.rise[0] == 0.0 && gaps.rise[1] == 24.0 && gaps.rise[2] == 0.0
+    let steady = [0.0f32; 2048]
+    for i in 0..2048 { steady[i] = if i % 2 == 0 { 0.25 } else { -0.25 } }
+    assert psy_pulse_gaps(x, steady).depth == 0.0
+    assert psy_pulse_gaps(steady, x).depth == 0.0
+}
+
+test "silence and loud noise stay finite" {
+    let s: u32 = 1
+    let x: Vec<f32> = []
+    for i in 0..4096 + 576 * 20 { x.push(if (i / 3000) % 2 == 0 { 0.0 } else { psy_test_noise(mut s) }) }
+    let zero = Vec.filled(x.len(), 0.0f32)
+    for ch in 1..3 {
+        let m = Model.new(0, 44100.0, ch, 64.0, false)
+        let l: [f32] = if ch == 1 { zero } else { x }
+        let r: [f32] = if ch == 1 { zero[0..0] } else { zero[0..] }
+        let w = psy_test_windows(m, l, r, 20)
+        for g in 1..19 {
+            let q = m.granule(psy_test_cut(l, g, LONG_BEFORE, LONG_AFTER), psy_test_cut(r, g, LONG_BEFORE, LONG_AFTER), w[g - 1..g + 2], true)
+            assert q.loud.is_finite()
+            for c in 0..4 {
+                for b in 0..22 {
+                    let e = q.energy_long[c][b]
+                    let t = q.allowed_long[c][b]
+                    assert e.is_finite() && t.is_finite() && t >= 0.0 && t <= 1.5 * e.max(1e-3) + 1e9
+                }
+                for b in 0..13 {
+                    for k in 0..3 { assert q.energy_short[c][b][k].is_finite() && q.allowed_short[c][b][k].is_finite() }
+                }
+            }
+        }
+    }
+}
+
+test "block types follow the state diagram" {
+    let m = Model.new(0, 44100.0, 1, 64.0, false)
+    let s = PsyState.new()
+    let last: Block = .Long
+    let seed: u32 = 7
+    let shorts: u64 = 0
+    let now = false
+    for _ in 0..2000 {
+        let next = psy_test_noise(mut seed) > 0.5
+        let block = m.block(mut s, now, next)
+        assert match block {
+            .Long | .Start => last is .Long || last is .Stop
+            .Short => last is .Start || last is .Short
+            .Stop => last is .Short
+        }
+        if now { assert block is .Short }
+        if block is .Short { shorts += 1 }
+        last = block
+        now = next
+    }
+    assert shorts > 20
+}
+
+test "a tone masks less than noise" {
+    let m = Model.new(0, 44100.0, 1, 64.0, false)
+    let x: Vec<f32> = []
+    for i in 0..4096 + 576 * 7 { x.push(0.3 * sin(i.to_f64() * 0.1425).to_f32()) }
+    let w = psy_test_windows(m, x, x[0..0], 7)
+    let q = m.granule(psy_test_cut(x, 5, LONG_BEFORE, LONG_AFTER), x[0..0], w[4..7], false)
+    // lines 24 to 30: about 1000 Hz
+    assert q.allowed_long[0][6] / q.energy_long[0][6] < 0.1
+    assert !w[5].attack
+}
+
+@budget(max_heap_allocs: 0)
+priv fn psy_test_granule(m: Model, x: [f32], near: [Windows]) -> f32 {
+    let w = m.short(x[0..1472], x[0..1472], true, m.detect_attack(x[0..1472], x[0..1472]))
+    w.energy[0] + m.granule(x, x, near, true).loud
+}
+
+test "analysis does not allocate" {
+    let m = Model.new(0, 44100.0, 2, 192.0, false)
+    let x = Vec.filled(2048, 0.25f32)
+    let w = m.short(x[0..1472], x[0..1472], true, false)
+    assert psy_test_granule(m, x, [w, w, w]).is_finite()
+}

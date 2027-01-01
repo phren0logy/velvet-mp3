@@ -1,4 +1,14 @@
-# Velvet MP3
+# Velvet MP3 in Blood
+
+This fork adds a [native Blood 0.0.30 encoder and streaming API](blood/README.md) alongside the portable Rust encoder from [Velvet MP3 0.1.1](https://github.com/marcoarment/velvet-mp3/commit/1a2540158c2d2c7e039c859658f0e05721dab3c2). Both encoders produced byte-identical MP3s in 193 comparisons on the M2 Max MacBook Pro and 254 on Linux.
+
+Across nine workloads, median speedups on the Mac were **1.20×** by single-thread CPU cycles and **1.71×** by 12-thread elapsed time. On the Linux i7-13700K, the corresponding results were **1.48×** and **2.36×** with 24 threads for elapsed time. Other work on either machine can affect elapsed time.
+
+[Build the Blood CLI](blood/README.md#build-and-run) · [Mac and Linux measurements](benchmarks/bloodshot/platforms.md) · [Bloodshot animation on Linux](benchmarks/bloodshot/velvet-speed.mp4)
+
+![Blood speedup by clip and encoding mode relative to Rust 0.1.1 on Apple silicon and Linux](benchmarks/bloodshot/velvet-speed-mac-linux.png)
+
+## Original Velvet MP3 project
 
 A fast, high-quality, public-domain MP3 encoder that outperforms or effectively matches all other known encoders in sound quality, especially at lower bitrates.
 

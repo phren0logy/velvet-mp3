@@ -1,0 +1,905 @@
+namespace velvet
+
+// Power spectra, and the masking they cause, at one time-frequency
+// resolution. A port of src/spectrum.rs that gives the same bits.
+//
+// Everything with a value per channel is stored with the channels (L, R, M
+// and S; `lanes` = 4) side by side, or as plain values in mono (`lanes` = 1).
+// Sums over neighbouring bins then are sums of whole vectors, in the order of
+// the Rust version. Tables with a value per partition or band repeat it for
+// each lane, and have a few values of padding up to a multiple of eight.
+
+// Lengths of the Hann windows; that of the long one is `Params.long_window`.
+priv const LONG_WINDOW: u64 = 1632
+priv const SHORT_WINDOW: u64 = 384
+priv const PSY_EPS: f32 = 1e-9
+// 0.1 * log2(10)
+priv const PSY_DB: f32 = 0.3321928
+priv const PSY_BANDS_MAX: u64 = 22
+// Values per partition of the long analysis: 96 partitions in 4 channels.
+priv const PSY_CELLS: u64 = 384
+
+pub fn bark(f: f32) -> f32 {
+    // Traunmueller (1990)
+    let z = 26.81 * f / (1960.0 + f) - 0.53
+    if z < 2.0 { z = z + 0.15 * (2.0 - z) }
+    if z > 20.1 { z + 0.22 * (z - 20.1) } else { z }
+}
+
+@derive(Copy)
+priv struct Partition {
+    lo: u64
+    // exclusive, like all ends here
+    hi: u64
+    z: f32
+    // Range of bins over which flatness is measured.
+    flat_lo: u64
+    flat_hi: u64
+    // Whole partitions within that range, and the bins they span.
+    p0: u64
+    p1: u64
+    b0: u64
+    b1: u64
+    trim: f32
+}
+
+// A scalefactor band: its first and last bins with their shares, the full
+// bins between them, and its range in the lists of partitions.
+@derive(Copy)
+priv struct PsyBand {
+    bin0: u64
+    share0: f32
+    bin1: u64
+    share1: f32
+    lo: u64
+    hi: u64
+    part_lo: u64
+    part_hi: u64
+    width: f32
+}
+
+priv struct Analyzer {
+    n: u64
+    lanes: u64
+    // Of half the size in mono, where even and odd samples are its real and imaginary parts.
+    fft: Fft
+    turn_c: Vec<f32>
+    turn_s: Vec<f32>
+    window: Vec<f32>
+    parts: Vec<Partition>
+    // Masking at a partition caused by each of those within its reach, to the power `add_exp`.
+    spread: Vec<f32>
+    row_at: Vec<u64>
+    reach_lo: Vec<u64>
+    reach_hi: Vec<u64>
+    // Trims included.
+    norm: Vec<f32>
+    tone_offset: Vec<f32>
+    bins: Vec<f32>
+    bands: Vec<PsyBand>
+    band_part: Vec<u64>
+    band_share: Vec<f32>
+    band_width: Vec<f32>
+}
+
+// Room for one analysis: the FFT works in all of it, then the power spectrum
+// goes to the half that does not hold the result, and the sums of its
+// logarithms to the other. All of that stays in the first-level cache.
+// Vectors that cross cache lines are slow, so it is aligned.
+@align(64)
+priv struct LongWork { buf: [f32; 8336] = [0.0; 8336] }
+
+@align(64)
+priv struct ShortWork { buf: [f32; 2192] = [0.0; 2192] }
+
+// The functions of math.blood for eight values, with the same results.
+
+@inline(always)
+priv fn x8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+@inline(always)
+priv fn x4(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+
+// Like `f32.clamp`: a NaN stays one.
+@inline(always)
+priv fn clamp_x8(v: simd<f32, 8>, lo: f32, hi: f32) -> simd<f32, 8> {
+    let high = std.simd.f32x8.select(v > x8(hi), x8(hi), v)
+    std.simd.f32x8.select(v < x8(lo), x8(lo), high)
+}
+
+@inline(always)
+priv fn fast_log2_pos_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let bits = std.simd.f32x8.to_bits(x)
+    // The exponent as a number: put it below the bits of 2^23 and subtract that and the bias.
+    let e = std.simd.f32x8.from_bits((bits >> std.simd.u32x8.splat(23)) | std.simd.u32x8.splat(0x4b000000)) - x8(8388735.0)
+    let t = std.simd.f32x8.from_bits((bits & std.simd.u32x8.splat(0x007fffff)) | std.simd.u32x8.splat(0x3f800000)) - x8(1.0)
+    let t2 = t * t
+    let t4 = t2 * t2
+    let p01 = x8(1.65e-5) + t * x8(1.4414924)
+    let p23 = x8(-0.7064864) + t * x8(0.4094703)
+    let p45 = x8(-0.1874886) + t * x8(0.043005)
+    e + (p01 + t2 * p23 + t4 * p45)
+}
+
+@inline(always)
+priv fn fast_log2_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    fast_log2_pos_x8(std.simd.f32x8.max(x, x8(1e-37)))
+}
+
+@inline(always)
+priv fn fast_exp2_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let y = std.simd.f32x8.min(std.simd.f32x8.max(x, x8(-126.0)), x8(126.0)) + x8(126.0)
+    // Adding 2^23 rounds to an integer; step back where it went up. All of it is exact.
+    let near = (y + x8(8388608.0)) - x8(8388608.0)
+    let k = std.simd.f32x8.select(near > y, near - x8(1.0), near)
+    let f = y - k
+    let p = x8(1.0) + f * (x8(0.6931472) + f * (x8(0.2402265) + f * (x8(0.0555041) + f * (x8(0.0096181) + f * x8(0.0013334)))))
+    // k + 1 ends up in the low bits of the sum, and the shift drops all others.
+    let scale = std.simd.f32x8.from_bits(std.simd.f32x8.to_bits(k + x8(8388609.0)) << std.simd.u32x8.splat(23))
+    scale * p
+}
+
+@inline(always)
+priv fn lanes_low(a: simd<f32, 8>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3)])
+}
+
+@inline(always)
+priv fn lanes_high(a: simd<f32, 8>) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(4), a.lane(5), a.lane(6), a.lane(7)])
+}
+
+@inline(always)
+priv fn lanes_reverse(a: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(7), a.lane(6), a.lane(5), a.lane(4), a.lane(3), a.lane(2), a.lane(1), a.lane(0)])
+}
+
+// The lanes added one after the other.
+@inline(always)
+priv fn lanes_sum(s: simd<f32, 8>) -> f32 {
+    s.lane(0) + s.lane(1) + s.lane(2) + s.lane(3) + s.lane(4) + s.lane(5) + s.lane(6) + s.lane(7)
+}
+
+// Sum of bins in eight lanes, for one channel.
+@inline(always) @overflow(wrap)
+priv fn sum_bins(x: [f32], lo: u64, hi: u64) -> f32 {
+    let k = lo
+    let s = x8(0.0)
+    let whole = hi - lo >= 8
+    while k + 8 <= hi {
+        s = s + std.simd.f32x8.load_slice(x, k)
+        k += 8
+    }
+    let rest = 0.0f32
+    while k < hi {
+        rest += x[k]
+        k += 1
+    }
+    if whole { lanes_sum(s) + rest } else { rest }
+}
+
+// The same for each of four channels.
+@inline(always) @overflow(wrap)
+priv fn sum_bins_x4(x: [f32], lo: u64, hi: u64) -> simd<f32, 4> {
+    let k = 4 * lo
+    let end = 4 * hi
+    let rest = x4(0.0)
+    if end - k < 32 {
+        while k < end {
+            rest = rest + std.simd.f32x4.load_slice(x, k)
+            k += 4
+        }
+        return rest
+    }
+    let s01 = x8(0.0)
+    let s23 = x8(0.0)
+    let s45 = x8(0.0)
+    let s67 = x8(0.0)
+    while k + 32 <= end {
+        // one bounds check instead of four
+        let v = x[k..k + 32]
+        s01 = s01 + std.simd.f32x8.load_slice(v, 0)
+        s23 = s23 + std.simd.f32x8.load_slice(v, 8)
+        s45 = s45 + std.simd.f32x8.load_slice(v, 16)
+        s67 = s67 + std.simd.f32x8.load_slice(v, 24)
+        k += 32
+    }
+    while k < end {
+        rest = rest + std.simd.f32x4.load_slice(x, k)
+        k += 4
+    }
+    let a = lanes_low(s01) + lanes_high(s01) + lanes_low(s23) + lanes_high(s23)
+    a + lanes_low(s45) + lanes_high(s45) + lanes_low(s67) + lanes_high(s67) + rest
+}
+
+// Scalar product in eight lanes.
+@inline(always) @overflow(wrap)
+priv fn dot_x8(x: [f32], at: u64, y: [f32], from: u64, n: u64) -> f32 {
+    let k: u64 = 0
+    let s = x8(0.0)
+    while k + 8 <= n {
+        s = std.simd.f32x8.load_slice(x, at + k) * std.simd.f32x8.load_slice(y, from + k) + s
+        k += 8
+    }
+    let rest = 0.0f32
+    while k < n {
+        rest += x[at + k] * y[from + k]
+        k += 1
+    }
+    lanes_sum(s) + rest
+}
+
+priv fn psy_trim_at(p: Params, z: f32) -> f32 {
+    let at = [1.0f32, 5.0, 9.0, 11.0, 13.0, 15.0, 17.0, 19.0, 21.0, 23.0]
+    let trim = [p.trim0, p.trim1, p.trim2, p.trim3, p.trim4, p.trim5, p.trim6, p.trim7, p.trim8, p.trim9]
+    let i: u64 = 1
+    while i < 9 && at[i] < z { i += 1 }
+    trim[i - 1] + (trim[i] - trim[i - 1]) * ((z - at[i - 1]) / (at[i] - at[i - 1])).clamp(0.0, 1.0)
+}
+
+priv fn psy_repeat(xs: [f32], lanes: u64, pad: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(xs.len() * lanes + 8)
+    for x in xs {
+        for _ in 0..lanes { out.push(x) }
+    }
+    while out.len() % 8 != 0 { out.push(pad) }
+    out
+}
+
+priv fn psy_partitions(n: u64, width: f32, rate: f32, p: Params) -> Vec<Partition> {
+    let hz = rate / n.to_f32()
+    let half = n / 2
+    let z_of: Vec<f32> = []
+    for k in 0..half + 2 { z_of.push(bark(k.to_f32() * hz)) }
+    let parts: Vec<Partition> = []
+    let lo: u64 = 0
+    while lo <= half {
+        let hi = lo + 1
+        while hi <= half && z_of[hi] - z_of[lo] < width { hi += 1 }
+        let z = 0.5 * (z_of[lo] + z_of[hi - 1])
+        // at least eight bins, so that flatness means something
+        let a = lo
+        let b = hi
+        while a > 0 && (z - z_of[a - 1] < p.flat_width || b - a < 5) { a -= 1 }
+        while b <= half && (z_of[b] - z < p.flat_width || b - a < 9) { b += 1 }
+        parts.push(Partition { lo, hi, z, flat_lo: a, flat_hi: b, p0: 0, p1: 0, b0: b, b1: b, trim: db(psy_trim_at(p, z)) })
+        lo = hi
+    }
+    // The energies of whole partitions within the range save adding up their bins again.
+    for i in 0..parts.len() {
+        let p0: u64 = 0
+        while p0 < parts.len() && parts[p0].lo < parts[i].flat_lo { p0 += 1 }
+        let p1: u64 = 0
+        while p1 < parts.len() && parts[p1].hi <= parts[i].flat_hi { p1 += 1 }
+        if p0 < p1 {
+            let b0 = parts[p0].lo
+            let b1 = parts[p1 - 1].hi
+            parts[i].p0 = p0
+            parts[i].p1 = p1
+            parts[i].b0 = b0
+            parts[i].b1 = b1
+        }
+    }
+    parts
+}
+
+// `lines`: number of MDCT lines that span the band from 0 to half the sample rate.
+pub fn Analyzer.new(n: u64, window_len: u64, width: f32, rate: f32, sfb: [u64], lines: u64, p: Params, lanes: u64) -> Analyzer {
+    assert (n == 2048 && window_len == LONG_WINDOW) || (n == 512 && window_len == SHORT_WINDOW)
+    // Hann, scaled so that a full-scale sine has the same energy whatever the length,
+    // times 32768 so that samples need no scaling.
+    let window: Vec<f32> = []
+    for i in 0..window_len {
+        let s = sin(FFT_PI * (i.to_f64() + 0.5) / window_len.to_f64())
+        window.push((s * s * 2.0 / window_len.to_f64()).to_f32() * 32768.0)
+    }
+    let hz = rate / n.to_f32()
+    let half = n / 2
+    let parts = psy_partitions(n, width, rate, p)
+    let np = parts.len()
+    assert np * lanes <= PSY_CELLS
+    let spread: Vec<f32> = []
+    let row_at: Vec<u64> = []
+    let reach_lo: Vec<u64> = []
+    let reach_hi: Vec<u64> = []
+    let norm: Vec<f32> = []
+    let tone: Vec<f32> = []
+    let bins: Vec<f32> = []
+    let row = Vec.filled(np, 0.0f32)
+    for j in 0..np {
+        for k in 0..np {
+            let dz = parts[j].z - parts[k].z
+            let loss = if dz >= 0.0 { p.spread_up * dz } else { -p.spread_down * dz }
+            row[k] = db(-loss * p.add_exp)
+        }
+        tone.push(p.tone_offset + p.tone_slope * parts[j].z)
+        bins.push((parts[j].hi - parts[j].lo).to_f32())
+        // Normalize only the range used in masking. The diagonal always has weight 1.
+        let a: u64 = 0
+        while !(row[a] > 3e-4) { a += 1 }
+        let b = np
+        while !(row[b - 1] > 3e-4) { b -= 1 }
+        row_at.push(spread.len())
+        reach_lo.push(a)
+        reach_hi.push(b)
+        let sum = 0.0f32
+        for k in a..b {
+            spread.push(row[k])
+            sum += row[k]
+        }
+        norm.push(p_pow(sum, -p.spread_norm / p.add_exp) * parts[j].trim)
+    }
+    let line_hz = 0.5 * rate / lines.to_f32()
+    let bands: Vec<PsyBand> = []
+    let band_part: Vec<u64> = []
+    let band_share: Vec<f32> = []
+    let widths: Vec<f32> = []
+    for i in 0..sfb.len() - 1 {
+        let a = sfb[i].to_f32() * line_hz / hz
+        let b = sfb[i + 1].to_f32() * line_hz / hz
+        let first = half + 1
+        let last: u64 = 0
+        let share0 = 0.0f32
+        let share1 = 0.0f32
+        let part_lo = band_part.len()
+        let q: u64 = 0
+        for bin in 0..half + 1 {
+            let x = bin.to_f32()
+            let share = (b.min(x + 0.5) - a.max(x - 0.5)).max(0.0)
+            while bin >= parts[q].hi { q += 1 }
+            if !(share > 0.0) { continue }
+            if first > half {
+                first = bin
+                share0 = share
+            }
+            last = bin
+            share1 = share
+            let end = band_part.len()
+            if end == part_lo || band_part[end - 1] != q {
+                band_part.push(q)
+                band_share.push(share)
+            } else {
+                band_share[end - 1] += share
+            }
+        }
+        assert first <= last
+        let part_hi = band_part.len()
+        let total = 0.0f32
+        for k in part_lo..part_hi { total += band_share[k] }
+        widths.push(total)
+        bands.push(PsyBand {
+            bin0: first
+            share0
+            bin1: last
+            share1: if last > first { share1 } else { 0.0 }
+            lo: first + 1
+            hi: std.num.max(last, first + 1)
+            part_lo
+            part_hi
+            width: total
+        })
+    }
+    assert bands.len() <= PSY_BANDS_MAX
+    let turn_c: Vec<f32> = []
+    let turn_s: Vec<f32> = []
+    for k in 0..half / 2 + 1 {
+        let a = -2.0 * FFT_PI * k.to_f64() / n.to_f64()
+        turn_c.push(cos(a).to_f32())
+        turn_s.push(sin(a).to_f32())
+    }
+    Analyzer {
+        n
+        lanes
+        fft: Fft.new(if lanes == 1 { half } else { n })
+        turn_c
+        turn_s
+        window
+        parts
+        spread
+        row_at
+        reach_lo
+        reach_hi
+        norm: psy_repeat(norm, lanes, 0.0)
+        tone_offset: psy_repeat(tone, lanes, 0.0)
+        bins: psy_repeat(bins, lanes, 1.0)
+        bands
+        band_part
+        band_share
+        band_width: psy_repeat(widths, lanes, 1.0)
+    }
+}
+
+@inline(always)
+priv fn lanes_even(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(0), a.lane(2), a.lane(4), a.lane(6), b.lane(0), b.lane(2), b.lane(4), b.lane(6)])
+}
+
+@inline(always)
+priv fn lanes_odd(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(1), a.lane(3), a.lane(5), a.lane(7), b.lane(1), b.lane(3), b.lane(5), b.lane(7)])
+}
+
+// Where the power spectrum starts in the buffer, and where the sums of its
+// logarithms do. See `fft_result` for the sizes in question.
+@inline(always) @overflow(wrap)
+priv fn power_start(n: u64, lanes: u64) -> u64 {
+    if lanes == 4 {
+        if n == 2048 { 0 } else { 2 * n + FFT_GAP }
+    } else {
+        if n == 2048 { n + FFT_GAP } else { 0 }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn logs_start(n: u64, lanes: u64) -> u64 {
+    if power_start(n, lanes) != 0 { 0 } else if lanes == 4 { 2 * n + FFT_GAP } else { n + FFT_GAP }
+}
+
+// Real FFT of even and odd samples as the parts of a complex one of half the size.
+@inline(always) @overflow(wrap)
+priv fn power_mono(n: u64, len: u64, a: Analyzer, x: [f32], mut buf: [f32]) {
+    let m = n / 2
+    let to = power_start(n, 1)
+    let w = a.window[0..len]
+    let lead = (n - len) / 4
+    std.slice.fill(mut buf[0..lead], 0.0)
+    std.slice.fill(mut buf[lead + len / 2..m + lead], 0.0)
+    std.slice.fill(mut buf[m + lead + len / 2..2 * m], 0.0)
+    let i: u64 = 0
+    while i < len {
+        let u = std.simd.f32x8.load_slice(w, i) * std.simd.f32x8.load_slice(x, i)
+        let v = std.simd.f32x8.load_slice(w, i + 8) * std.simd.f32x8.load_slice(x, i + 8)
+        std.simd.f32x8.store_slice(lanes_even(u, v), mut buf, lead + i / 2)
+        std.simd.f32x8.store_slice(lanes_odd(u, v), mut buf, m + lead + i / 2)
+        i += 16
+    }
+    a.fft.run(mut buf)
+    let at = fft_result(m)
+    let at_i = at + m
+    let tc = a.turn_c[0..m / 2 + 1]
+    let ts = a.turn_s[0..m / 2 + 1]
+    let dc = buf[at] + buf[at_i]
+    let nyq = buf[at] - buf[at_i]
+    let q = m / 2
+    buf[to] = dc * dc + PSY_EPS
+    buf[to + m] = nyq * nyq + PSY_EPS
+    buf[to + q] = buf[at + q] * buf[at + q] + buf[at_i + q] * buf[at_i + q] + PSY_EPS
+    let half = x8(0.5)
+    let eps = x8(PSY_EPS)
+    let k: u64 = 1
+    while k + 8 <= q {
+        let back = m - k - 7
+        let ar = std.simd.f32x8.load_slice(buf, at + k)
+        let ai = std.simd.f32x8.load_slice(buf, at_i + k)
+        let br = lanes_reverse(std.simd.f32x8.load_slice(buf, at + back))
+        let bi = lanes_reverse(std.simd.f32x8.load_slice(buf, at_i + back))
+        let c = std.simd.f32x8.load_slice(tc, k)
+        let s = std.simd.f32x8.load_slice(ts, k)
+        let er = half * (ar + br)
+        let ei = half * (ai - bi)
+        let or = half * (ai + bi)
+        let oi = half * (br - ar)
+        let tr = c * or - s * oi
+        let ti = c * oi + s * or
+        let xr = er + tr
+        let xi = ei + ti
+        let yr = er - tr
+        let yi = ei - ti
+        std.simd.f32x8.store_slice(xr * xr + xi * xi + eps, mut buf, to + k)
+        std.simd.f32x8.store_slice(lanes_reverse(yr * yr + yi * yi + eps), mut buf, to + back)
+        k += 8
+    }
+    while k < q {
+        let er = 0.5 * (buf[at + k] + buf[at + m - k])
+        let ei = 0.5 * (buf[at_i + k] - buf[at_i + m - k])
+        let or = 0.5 * (buf[at_i + k] + buf[at_i + m - k])
+        let oi = 0.5 * (buf[at + m - k] - buf[at + k])
+        let tr = tc[k] * or - ts[k] * oi
+        let ti = tc[k] * oi + ts[k] * or
+        let xr = er + tr
+        let xi = ei + ti
+        let yr = er - tr
+        let yi = ei - ti
+        buf[to + k] = xr * xr + xi * xi + PSY_EPS
+        buf[to + m - k] = yr * yr + yi * yi + PSY_EPS
+        k += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn power_bin(mut buf: [f32], at: u64, k: u64, back: u64, n: u64, to: u64) {
+    let a = buf[at + k]
+    let b = buf[at + n + k]
+    let c = buf[at + back]
+    let d = buf[at + n + back]
+    let lr = 0.5 * (a + c)
+    let li = 0.5 * (b - d)
+    let rr = 0.5 * (b + d)
+    let ri = 0.5 * (c - a)
+    let pl = lr * lr + li * li
+    let pr = rr * rr + ri * ri
+    let cross = lr * rr + li * ri
+    buf[to] = pl + PSY_EPS
+    buf[to + 1] = pr + PSY_EPS
+    buf[to + 2] = (0.5 * (pl + pr) + cross).max(0.0) + PSY_EPS
+    buf[to + 3] = (0.5 * (pl + pr) - cross).max(0.0) + PSY_EPS
+}
+
+// One FFT for both channels; L, R, M and S follow from its symmetries.
+// Returns the scalar product of `weight` and the power of the louder of L
+// and R if `weigh`.
+@inline(always) @overflow(wrap)
+priv fn power_stereo(n: u64, len: u64, a: Analyzer, l: [f32], r: [f32], weigh: bool, weight: [f32], mut buf: [f32]) -> f32 {
+    let w = a.window[0..len]
+    let lead = (n - len) / 2
+    std.slice.fill(mut buf[0..lead], 0.0)
+    std.slice.fill(mut buf[lead + len..n + lead], 0.0)
+    std.slice.fill(mut buf[n + lead + len..2 * n], 0.0)
+    let i: u64 = 0
+    while i < len {
+        let v = std.simd.f32x8.load_slice(w, i)
+        std.simd.f32x8.store_slice(v * std.simd.f32x8.load_slice(l, i), mut buf, lead + i)
+        std.simd.f32x8.store_slice(v * std.simd.f32x8.load_slice(r, i), mut buf, n + lead + i)
+        i += 8
+    }
+    a.fft.run(mut buf)
+    let at = fft_result(n)
+    let to = power_start(n, 4)
+    let m = n / 2
+    power_bin(mut buf, at, 0, 0, n, to)
+    power_bin(mut buf, at, m, m, n, to + 4 * m)
+    let half = x8(0.5)
+    let eps = x8(PSY_EPS)
+    let zero = x8(0.0)
+    // The sums run in the lanes of `dot_x8`, one place further on: bins 1 to 8 are in the
+    // first vector, so the last lane has the multiples of 8 and starts with bin 0.
+    let sum_l = zero
+    let sum_r = zero
+    if weigh {
+        sum_l = std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, buf[to] * weight[0]])
+        sum_r = std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, buf[to + 1] * weight[0]])
+    }
+    let k: u64 = 1
+    while k + 8 <= m {
+        let back = n - k - 7
+        let ar = std.simd.f32x8.load_slice(buf, at + k)
+        let ai = std.simd.f32x8.load_slice(buf, at + n + k)
+        let br = lanes_reverse(std.simd.f32x8.load_slice(buf, at + back))
+        let bi = lanes_reverse(std.simd.f32x8.load_slice(buf, at + n + back))
+        let lr = half * (ar + br)
+        let li = half * (ai - bi)
+        let rr = half * (ai + bi)
+        let ri = half * (br - ar)
+        let pl = lr * lr + li * li
+        let pr = rr * rr + ri * ri
+        let cross = lr * rr + li * ri
+        let mean = half * (pl + pr)
+        let d0 = pl + eps
+        let d1 = pr + eps
+        let d2 = std.simd.f32x8.max(mean + cross, zero) + eps
+        let d3 = std.simd.f32x8.max(mean - cross, zero) + eps
+        if weigh {
+            let v = std.simd.f32x8.load_slice(weight, k)
+            sum_l = d0 * v + sum_l
+            sum_r = d1 * v + sum_r
+        }
+        let a0 = lanes_zip_lo(d0, d1)
+        let a1 = lanes_zip_hi(d0, d1)
+        let a2 = lanes_zip_lo(d2, d3)
+        let a3 = lanes_zip_hi(d2, d3)
+        let b0 = lanes_pair_lo(a0, a2)
+        let b1 = lanes_pair_hi(a0, a2)
+        let b2 = lanes_pair_lo(a1, a3)
+        let b3 = lanes_pair_hi(a1, a3)
+        std.simd.f32x8.store_slice(lanes_half_lo(b0, b1), mut buf, to + 4 * k)
+        std.simd.f32x8.store_slice(lanes_half_lo(b2, b3), mut buf, to + 4 * k + 8)
+        std.simd.f32x8.store_slice(lanes_half_hi(b0, b1), mut buf, to + 4 * k + 16)
+        std.simd.f32x8.store_slice(lanes_half_hi(b2, b3), mut buf, to + 4 * k + 24)
+        k += 8
+    }
+    let tail_l = std.simd.f32x8.to_array(sum_l)
+    let tail_r = std.simd.f32x8.to_array(sum_r)
+    let lane: u64 = 0
+    while k < m {
+        power_bin(mut buf, at, k, n - k, n, to + 4 * k)
+        if weigh {
+            tail_l[lane] += buf[to + 4 * k] * weight[k]
+            tail_r[lane] += buf[to + 4 * k + 1] * weight[k]
+        }
+        lane += 1
+        k += 1
+    }
+    if !weigh { return 0.0 }
+    let loud_l = tail_l[7]
+    let loud_r = tail_r[7]
+    for i in 0..7 {
+        loud_l += tail_l[i]
+        loud_r += tail_r[i]
+    }
+    loud_l += buf[to + 4 * m] * weight[m]
+    loud_r += buf[to + 4 * m + 1] * weight[m]
+    loud_l.max(loud_r)
+}
+
+// Inlined in these with constant sizes, for the same reason as in fft.blood.
+
+@inline(never)
+priv fn power_mono_long(a: Analyzer, x: [f32], mut buf: [f32]) {
+    power_mono(2048, LONG_WINDOW, a, x[0..LONG_WINDOW], mut buf[0..4224])
+}
+
+@inline(never)
+priv fn power_mono_short(a: Analyzer, x: [f32], mut buf: [f32]) {
+    power_mono(512, SHORT_WINDOW, a, x[0..SHORT_WINDOW], mut buf[0..1152])
+}
+
+@inline(never)
+priv fn power_stereo_long(a: Analyzer, l: [f32], r: [f32], weight: [f32], mut buf: [f32]) -> f32 {
+    power_stereo(2048, LONG_WINDOW, a, l[0..LONG_WINDOW], r[0..LONG_WINDOW], true, weight[0..1025], mut buf[0..8336])
+}
+
+@inline(never)
+priv fn power_stereo_short(a: Analyzer, l: [f32], r: [f32], mut buf: [f32]) {
+    let _ = power_stereo(512, SHORT_WINDOW, a, l[0..SHORT_WINDOW], r[0..SHORT_WINDOW], false, l[0..0], mut buf[0..2192])
+}
+
+// Power spectra of the long analysis around `centre`, `lanes` values per
+// bin; `Analyzer.spectrum` finds them in `buf`. Returns the scalar product
+// with `weight`, of the louder channel.
+pub fn Analyzer.power_long(a: Analyzer, l: [f32], r: [f32], centre: u64, weight: [f32], mut buf: [f32]) -> f32 {
+    let from = centre - LONG_WINDOW / 2
+    if a.lanes == 1 {
+        power_mono_long(a, l[from..from + LONG_WINDOW], mut buf)
+        dot_x8(buf, power_start(2048, 1), weight, 0, 1025)
+    } else {
+        power_stereo_long(a, l[from..from + LONG_WINDOW], r[from..from + LONG_WINDOW], weight, mut buf)
+    }
+}
+
+// The same for the short analysis, without weights.
+pub fn Analyzer.power_short(a: Analyzer, l: [f32], r: [f32], centre: u64, mut buf: [f32]) {
+    let from = centre - SHORT_WINDOW / 2
+    if a.lanes == 1 {
+        power_mono_short(a, l[from..from + SHORT_WINDOW], mut buf)
+    } else {
+        power_stereo_short(a, l[from..from + SHORT_WINDOW], r[from..from + SHORT_WINDOW], mut buf)
+    }
+}
+
+pub fn Analyzer.spectrum(a: Analyzer, buf: [f32]) -> [f32] {
+    let at = power_start(a.n, a.lanes)
+    buf[at..at + a.lanes * (a.n / 2 + 1)]
+}
+
+// Energy of every partition.
+@inline(never)
+pub fn Analyzer.energy(a: Analyzer, power: [f32], mut out: [f32]) {
+    if a.lanes == 1 {
+        for i in 0..a.parts.len() { out[i] = sum_bins(power, a.parts[i].lo, a.parts[i].hi) }
+    } else {
+        for i in 0..a.parts.len() {
+            std.simd.f32x4.store_slice(sum_bins_x4(power, a.parts[i].lo, a.parts[i].hi), mut out, 4 * i)
+        }
+    }
+}
+
+// In long spectra from bin 128, consecutive pairs share the first bin's log.
+// Keep both prefix additions in order. The final Nyquist bin stands alone.
+@inline(always) @overflow(wrap)
+priv fn psy_log_sums(n: u64, lanes: u64, mut buf: [f32]) {
+    let nyquist = n / 2
+    let exact = if nyquist > 512 { 128 } else { nyquist }
+    let from = power_start(n, lanes)
+    let to = logs_start(n, lanes)
+    if lanes == 1 {
+        buf[to] = 0.0
+        let k: u64 = 0
+        let acc = 0.0f32
+        while k < exact {
+            let v = fast_log2_pos_x8(std.simd.f32x8.load_slice(buf, from + k))
+            std.simd.f32x8.store_slice(v, mut buf, to + k + 1)
+            k += 8
+        }
+        while k < nyquist {
+            let a = std.simd.f32x8.load_slice(buf, from + k)
+            let b = std.simd.f32x8.load_slice(buf, from + k + 8)
+            let v = fast_log2_pos_x8(lanes_even(a, b))
+            let lo = std.simd.f32x8.from_array([v.lane(0), v.lane(0), v.lane(1), v.lane(1), v.lane(2), v.lane(2), v.lane(3), v.lane(3)])
+            let hi = std.simd.f32x8.from_array([v.lane(4), v.lane(4), v.lane(5), v.lane(5), v.lane(6), v.lane(6), v.lane(7), v.lane(7)])
+            std.simd.f32x8.store_slice(lo, mut buf, to + k + 1)
+            std.simd.f32x8.store_slice(hi, mut buf, to + k + 9)
+            k += 16
+        }
+        buf[to + nyquist + 1] = fast_log2_pos(buf[from + nyquist])
+        for i in 1..nyquist + 2 {
+            acc += buf[to + i]
+            buf[to + i] = acc
+        }
+        return
+    }
+    let acc = x4(0.0)
+    std.simd.f32x4.store_slice(acc, mut buf, to)
+    let k: u64 = 0
+    while k < 4 * exact {
+        let v = fast_log2_pos_x8(std.simd.f32x8.load_slice(buf, from + k))
+        acc = acc + lanes_low(v)
+        std.simd.f32x4.store_slice(acc, mut buf, to + k + 4)
+        acc = acc + lanes_high(v)
+        std.simd.f32x4.store_slice(acc, mut buf, to + k + 8)
+        k += 8
+    }
+    while k < 4 * nyquist {
+        let a = std.simd.f32x8.load_slice(buf, from + k)
+        let b = std.simd.f32x8.load_slice(buf, from + k + 8)
+        let v = fast_log2_pos_x8(lanes_half_lo(a, b))
+        acc = acc + lanes_low(v)
+        std.simd.f32x4.store_slice(acc, mut buf, to + k + 4)
+        acc = acc + lanes_low(v)
+        std.simd.f32x4.store_slice(acc, mut buf, to + k + 8)
+        acc = acc + lanes_high(v)
+        std.simd.f32x4.store_slice(acc, mut buf, to + k + 12)
+        acc = acc + lanes_high(v)
+        std.simd.f32x4.store_slice(acc, mut buf, to + k + 16)
+        k += 16
+    }
+    let last = fast_log2_pos_x8(std.simd.f32x8.load_slice(buf, from + k))
+    std.simd.f32x4.store_slice(acc + lanes_low(last), mut buf, to + k + 4)
+}
+
+@inline(never)
+priv fn psy_log_sums_long(mut buf: [f32]) { psy_log_sums(2048, 4, mut buf[0..8336]) }
+
+@inline(never)
+priv fn psy_log_sums_other(a: Analyzer, mut buf: [f32]) {
+    if a.lanes == 4 {
+        psy_log_sums(512, 4, mut buf[0..2192])
+    } else if a.n == 2048 {
+        psy_log_sums(2048, 1, mut buf[0..4224])
+    } else {
+        psy_log_sums(512, 1, mut buf[0..1152])
+    }
+}
+
+// Mean power over the range where flatness is measured, and the mean of its logarithm.
+@inline(never) @overflow(wrap)
+priv fn psy_flat_means(a: Analyzer, power: [f32], energy: [f32], pre: [f32], mut mean: [f32], mut logs: [f32]) {
+    for i in 0..a.parts.len() {
+        let q = a.parts[i]
+        let count = 1.0 / (q.flat_hi - q.flat_lo).to_f32()
+        if a.lanes == 1 {
+            let sum = sum_bins(power, q.flat_lo, q.b0) + sum_bins(power, q.b1, q.flat_hi)
+            for k in q.p0..q.p1 { sum += energy[k] }
+            mean[i] = sum * count
+            logs[i] = (pre[q.flat_hi] - pre[q.flat_lo]) * count
+        } else {
+            let sum = sum_bins_x4(power, q.flat_lo, q.b0) + sum_bins_x4(power, q.b1, q.flat_hi)
+            let k = 4 * q.p0
+            while k < 4 * q.p1 {
+                sum = sum + std.simd.f32x4.load_slice(energy, k)
+                k += 4
+            }
+            std.simd.f32x4.store_slice(sum * x4(count), mut mean, 4 * i)
+            let high = std.simd.f32x4.load_slice(pre, 4 * q.flat_hi)
+            let low = std.simd.f32x4.load_slice(pre, 4 * q.flat_lo)
+            std.simd.f32x4.store_slice((high - low) * x4(count), mut logs, 4 * i)
+        }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn psy_spread_x4(a: Analyzer, masker: [f32], mut out: [f32]) {
+    let w: [f32] = a.spread
+    for j in 0..a.parts.len() {
+        let at = a.row_at[j]
+        let m = 4 * a.reach_lo[j]
+        let count = a.reach_hi[j] - a.reach_lo[j]
+        let whole = count & 0xfffffffffffffffc
+        let s0 = x4(0.0)
+        let s1 = x4(0.0)
+        let s2 = x4(0.0)
+        let s3 = x4(0.0)
+        let k = whole
+        while k < count {
+            s0 = x4(w[at + k]) * std.simd.f32x4.load_slice(masker, m + 4 * k) + s0
+            k += 1
+        }
+        k = 0
+        while k < whole {
+            let v = w[at + k..at + k + 4]
+            let x = masker[m + 4 * k..m + 4 * k + 16]
+            s0 = x4(v[0]) * std.simd.f32x4.load_slice(x, 0) + s0
+            s1 = x4(v[1]) * std.simd.f32x4.load_slice(x, 4) + s1
+            s2 = x4(v[2]) * std.simd.f32x4.load_slice(x, 8) + s2
+            s3 = x4(v[3]) * std.simd.f32x4.load_slice(x, 12) + s3
+            k += 4
+        }
+        std.simd.f32x4.store_slice((s0 + s1) + (s2 + s3), mut out, 4 * j)
+    }
+}
+
+// Masking threshold by partition of the spectrum in `buf`, whose other half is overwritten.
+@inline(never) @overflow(wrap)
+pub fn Analyzer.mask(a: Analyzer, p: Params, mut buf: [f32], mut out: [f32]) {
+    let cells = a.parts.len() * a.lanes
+    let energy = [0.0f32; 384]
+    let mean = [0.0f32; 384]
+    let logs = [0.0f32; 384]
+    let masker = [0.0f32; 384]
+    if a.lanes == 4 && a.n == 2048 { psy_log_sums_long(mut buf) } else { psy_log_sums_other(a, mut buf) }
+    let power = a.spectrum(buf)
+    let at = logs_start(a.n, a.lanes)
+    a.energy(power, mut energy)
+    psy_flat_means(a, power, energy, buf[at..at + a.lanes * (a.n / 2 + 2)], mut mean, mut logs)
+    let slope = x8(1.0 / (p.flat_hi - p.flat_lo).max(0.1))
+    let noise = x8(p.noise_offset)
+    let i: u64 = 0
+    while i < cells {
+        let level = fast_log2_pos_x8(std.simd.f32x8.load_slice(mean, i)) - std.simd.f32x8.load_slice(logs, i)
+        let tone = clamp_x8((x8(3.0103) * level - x8(p.flat_lo)) * slope, 0.0, 1.0)
+        let offset = tone * std.simd.f32x8.load_slice(a.tone_offset, i) + (x8(1.0) - tone) * noise
+        let loud = fast_log2_pos_x8(std.simd.f32x8.load_slice(energy, i))
+        std.simd.f32x8.store_slice(fast_exp2_x8(x8(p.add_exp) * (loud - offset * x8(PSY_DB))), mut masker, i)
+        i += 8
+    }
+    if a.lanes == 1 {
+        for j in 0..cells {
+            out[j] = dot_x8(a.spread, a.row_at[j], masker, a.reach_lo[j], a.reach_hi[j] - a.reach_lo[j])
+        }
+    } else {
+        psy_spread_x4(a, masker, mut out)
+    }
+    let root = x8(1.0 / p.add_exp)
+    i = 0
+    while i < cells {
+        let v = fast_log2_x8(std.simd.f32x8.load_slice(out, i)) * root
+        std.simd.f32x8.store_slice(fast_exp2_x8(v) * std.simd.f32x8.load_slice(a.norm, i), mut out, i)
+        i += 8
+    }
+}
+
+// Energy and threshold of the scalefactor bands, `lanes` values for each.
+@inline(never) @overflow(wrap)
+pub fn Analyzer.to_bands(a: Analyzer, power: [f32], threshold: [f32], p: Params, mut energy: [f32; 88], mut allowed: [f32; 88]) {
+    let mono = a.lanes == 1
+    let exp = if p.band_exp.abs() < 1e-3 { 1e-3 } else { p.band_exp }
+    let pivot = x8(-p.smr_pivot * PSY_DB)
+    let density = [0.0f32; 384]
+    let i: u64 = 0
+    while i < a.parts.len() * a.lanes {
+        let t = std.simd.f32x8.load_slice(threshold, i)
+        let w = std.simd.f32x8.load_slice(a.bins, i)
+        // One is rounded once and the other twice, as in the Rust version; the sum is at least 1e-30.
+        let mean = if mono { t / w } else { t * (x8(1.0) / w) }
+        std.simd.f32x8.store_slice(fast_exp2_x8(x8(exp) * fast_log2_x8(mean + x8(1e-30))), mut density, i)
+        i += 8
+    }
+    for b in 0..a.bands.len() {
+        let q = a.bands[b]
+        if mono {
+            energy[b] = sum_bins(power, q.lo, q.hi) + (power[q.bin0] * q.share0 + power[q.bin1] * q.share1)
+            let t = 0.0f32
+            for k in q.part_lo..q.part_hi { t += density[a.band_part[k]] * a.band_share[k] }
+            allowed[b] = t
+        } else {
+            let first = std.simd.f32x4.load_slice(power, 4 * q.bin0) * x4(q.share0)
+            let last = std.simd.f32x4.load_slice(power, 4 * q.bin1) * x4(q.share1)
+            std.simd.f32x4.store_slice(sum_bins_x4(power, q.lo, q.hi) + first + last, mut energy, 4 * b)
+            let t = x4(0.0)
+            for k in q.part_lo..q.part_hi {
+                t = std.simd.f32x4.load_slice(density, 4 * a.band_part[k]) * x4(a.band_share[k]) + t
+            }
+            std.simd.f32x4.store_slice(t, mut allowed, 4 * b)
+        }
+    }
+    let inv_exp = x8(1.0 / exp)
+    i = 0
+    while i < a.bands.len() * a.lanes {
+        let w = std.simd.f32x8.load_slice(a.band_width, i)
+        let e = std.simd.f32x8.load_slice(energy, i)
+        let t = std.simd.f32x8.load_slice(allowed, i)
+        let level = if mono { fast_log2_x8(t / w) / x8(exp) } else { fast_log2_x8(t * (x8(1.0) / w)) * inv_exp }
+        let ratio = fast_log2_x8(w * fast_exp2_x8(level) / e)
+        std.simd.f32x8.store_slice(e * fast_exp2_x8(pivot + (ratio - pivot) * x8(p.smr_exp)), mut allowed, i)
+        i += 8
+    }
+}

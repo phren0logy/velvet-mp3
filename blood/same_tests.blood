@@ -1,0 +1,82 @@
+namespace velvet
+
+// The integer signal from tests/same.rs, including its bursts and quiet sections.
+@overflow(wrap)
+priv fn same_test_signal(samples: u64, channels: u64) -> Vec<Vec<f32>> {
+    let seed: u32 = 1
+    let tones = [(2145386496i64, 0i64, 40000000i64), (2131000000, 0, 90000000), (1900000000, 0, 200000000)]
+    let out: Vec<Vec<f32>> = []
+    for _ in 0..channels {
+        out.push(Vec.with_capacity<f32>(samples))
+    }
+    for i in 0..samples {
+        let sum: i64 = 0
+        for tone in mut tones {
+            let (c, y2, y1) = tone
+            let y = ((c * y1) >> 30) - y2
+            tone = (c, y1, std.num.clamp(y, -(1i64 << 40), 1i64 << 40))
+            sum += y >> 15
+        }
+        seed = seed * 1664525 + 1013904223
+        let noise = (seed >> 16).to_i64() - 32768
+        let envelope = 9000 - i.to_i64() % 9000
+        let burst = noise * (envelope * envelope) / (9000 * 9000)
+        let quiet: i64 = if i / 30000 % 3 == 2 { 6 } else { 0 }
+        for ch in 0..channels {
+            let sample = ((sum * (3 + ch.to_i64()) / 4 + burst) >> quiet).to_f32() / 65536.0
+            out[ch].push(std.num.clamp(sample, -1.0, 1.0))
+        }
+    }
+    out
+}
+
+priv fn same_test_check(rate: u32, channels: u64, mode: Mode, expected: u64) needs { std.tasks.Tasks } fails { EncodeError } {
+    let pcm = same_test_signal(150000, channels)
+    for threads in [1u64, 4] {
+        let mp3 = encode(pcm, rate, Settings { mode: mode, threads: threads })?
+        let checksum = std.hash.fnv1a(mp3)
+        assert checksum == expected
+    }
+}
+
+test "portable checksum for 44100 Hz stereo CBR 128" {
+    provide { std.tasks.PoolTasks } {
+        same_test_check(44100, 2, .Cbr(128), 0x68eef4b14a185108)?
+    }
+}
+
+test "portable checksum for 44100 Hz stereo CBR 48" {
+    provide { std.tasks.PoolTasks } {
+        same_test_check(44100, 2, .Cbr(48), 0x057213db82690864)?
+    }
+}
+
+test "portable checksum for 48000 Hz mono CBR 64" {
+    provide { std.tasks.PoolTasks } {
+        same_test_check(48000, 1, .Cbr(64), 0x0d3c78ab68894fae)?
+    }
+}
+
+test "portable checksum for 96000 Hz stereo CBR 320" {
+    provide { std.tasks.PoolTasks } {
+        same_test_check(96000, 2, .Cbr(320), 0xee471acbec919e67)?
+    }
+}
+
+test "portable checksum for 32000 Hz stereo ABR 100" {
+    provide { std.tasks.PoolTasks } {
+        same_test_check(32000, 2, .Abr(100), 0x53fecaa0fe661586)?
+    }
+}
+
+test "portable checksum for 44100 Hz stereo VBR 0" {
+    provide { std.tasks.PoolTasks } {
+        same_test_check(44100, 2, .Vbr(0.0), 0x78d44af7e9fc4f77)?
+    }
+}
+
+test "portable checksum for 48000 Hz mono VBR 5" {
+    provide { std.tasks.PoolTasks } {
+        same_test_check(48000, 1, .Vbr(5.0), 0x72bc3fed9cbe7795)?
+    }
+}

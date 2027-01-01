@@ -1,0 +1,130 @@
+namespace velvet
+
+// Synthetic bands spanning silence, binary quads, small books and escapes.
+// The expected f32 bit patterns below come from src/quant.rs, with lifting
+// disabled to test only the CPU curves and price estimates.
+priv fn curve_fixture(t: Tables, id: u64) -> Granule {
+    let layout = Layout.new(if id == 1 { .Short } else { .Long }, id, t.shape)
+    let scales: [f32; 9] = [0.0, 0.125, 0.001, 1e-13, 1.0, 0.00005, 2.3e-11, 13.5, 0.65]
+    let x = [0.0f32; 576]
+    for b in 0..layout.nbands {
+        for i in layout.edges[b]..layout.edges[b + 1] {
+            x[i] = scales[(id + b) % 9] * ((i * 1129 + 751 + id * 17) % 997).to_f32() / 997.0
+        }
+    }
+    let g = Granule.new(x, [0.0125; 39], [0.625; 39], false, layout, t)
+    g.airy = [false; 39]
+    move g
+}
+
+test "CBR measurement and extension match Rust for short blocks" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let g = curve_fixture(t, 1)
+    extend_measure(mut g, t, 0.00003, .Some(0.1))
+    assert g.curves[0].first == 14 && g.curves[0].d[14].to_bits() == 952323985
+    assert g.curves[10].first == 54 && g.curves[22].first == 63
+    // A six-line band leaves a pair after the quad.
+    assert g.curves[16].width == 6.0
+    assert g.curves[16].d[0].to_bits() == 956432785 && g.curves[16].r[0].to_bits() == 1121452032
+    extend_measure(mut g, t, 0.0000001, .Some(0.002))
+    assert g.curves[0].first == 0 && g.curves[0].d[0].to_bits() == 943777642
+    assert g.curves[10].first == 21 && g.curves[22].first == 43
+    assert g.curves[16].d[60].to_bits() == 1091447324 && g.curves[16].r[60].to_bits() == 1091174400
+    let out = [(0.25f32, 0.5f32); 3]
+    estimate(g, [0.0, 0.0004, 10.0], mut out)
+    assert out[0].0.to_bits() == 1050979076 && out[0].1.to_bits() == 1169665024
+    assert out[1].0.to_bits() == 1055052812 && out[1].1.to_bits() == 1162225664
+    assert out[2].0.to_bits() == 1151937794 && out[2].1.to_bits() == 1134428160
+}
+
+test "VBR probes, interpolation and estimate match Rust for long blocks" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let g = curve_fixture(t, 2)
+    measure(mut g, t, 0.0000002, .Some(0.0004), .None)
+    assert g.curves[2].first == 4 && g.curves[2].best_e == -53
+    assert g.curves[2].d[41].to_bits() == 1048662534 && g.curves[2].r[41].to_bits() == 1104653840
+    assert g.curves[19].first == 63 && g.curves[19].best_e == -200
+    let (d, r) = estimate_one(g, 0.0004)
+    assert d.to_bits() == 1034734286 && r.to_bits() == 1164705792
+    measure(mut g, t, 0.0000002, .Some(2.0), .None)
+    assert g.curves[2].first == 59 && g.curves[2].best_e == g.curves[2].zero
+    assert g.curves[2].d[60].to_bits() == 1074610683
+}
+
+test "curve hull prefers the coarser point on an exact price tie" {
+    let g = Granule { layout: Layout.new(.Long, 0, Shape {}) }
+    let c = Curve { first: 60 }
+    c.d[63] = 10.0
+    c.r[63] = 1.0
+    c.d[62] = 8.0
+    c.r[62] = 3.0
+    c.d[61] = 6.0
+    c.r[61] = 3.0
+    c.d[60] = 4.0
+    c.r[60] = 5.0
+    g.curves.push(c)
+    let out = [(0.0f32, 0.0f32); 3]
+    estimate(g, [0.5, 1.0, 2.0], mut out)
+    assert out[0].0 == 4.0 && out[1].0 == 6.0 && out[2].0 == 10.0
+    assert estimate_one(g, 1.0).1 == 3.0
+}
+
+test "empty step accumulates the trailing pair first and counts whole quads" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let g = Granule { layout: Layout.new(.Long, 0, t.shape) }
+    // Band 10 spans lines 52..62. Each small square rounds away when
+    // added to the tail's square, but their sum would change it by one ulp.
+    g.abs_x[52] = 0.00006
+    g.abs_x[56] = 0.00006
+    g.abs_x[60] = 0.25
+    g.peak_x[10] = 0.25
+    g.weight[10] = Weight { scale: 1.0, matter: 1.0, noise: 1.0, power: 1.0 }
+    curve_roots(g.abs_x, mut g.root)
+    curve_roots(g.peak_x, mut g.peak_root)
+    let empty: Option<f32> = .None
+    let (d, r) = eval_step(g, t, 10, 0, mut empty)
+    assert d == 0.0625 && r == 2.0 && empty.is_some()
+    assert eval_step(g, t, 10, 4, mut empty).0 == d
+    assert eval_step(g, t, 10, -UNITY, mut empty).1 == -1.0
+}
+
+test "eight binary steps preserve scalar summation and pair costs" (seed: u64, mut random: std.Tape) {
+    let n = 2 * (1 + random.pick(288))
+    let xs = [0.0f32; 576]
+    let roots = [0.0f32; 576]
+    for i in 0..n {
+        xs[i] = random.pick(4096).to_f32() / 4096.0
+    }
+    curve_roots(xs[0..n], mut roots)
+    let base = 250 + seed % 5
+    let steps = std.simd.f32x8.load_slice(STEP_TABLE, base)
+    let inverse = std.simd.f32x8.load_slice(INVERSE_TABLE, base)
+    let bias = Shape {}.round
+    let result = curve_binary_8(xs[0..n], roots[0..n], steps, inverse, bias)
+    for i in 0..8 {
+        let (noise, left, bits) = curve_binary(xs[0..n], roots[0..n], PACKED_TABLE.len_sign[1],
+                                             STEP_TABLE[base + i], INVERSE_TABLE[base + i], bias)
+        assert result.0[i].to_bits() == noise.to_bits()
+        assert result.1[i].to_bits() == left.to_bits()
+        assert result.2[i] == bits.to_f32()
+    }
+}
+
+test "curve hull skips interpolated steps until lifting refines the range" {
+    let c = Curve { first: 58, stride1_hi: 59 }
+    c.d[63] = 16.0
+    c.d[62] = 5.0
+    c.r[62] = 1.0
+    c.d[61] = 10.0
+    c.d[60] = 9.0
+    c.d[59] = 8.0
+    c.r[59] = 4.0
+    c.d[58] = 7.0
+    c.r[58] = 5.0
+    let hull = [CurveVertex {}; 64]
+    assert curve_hull(c, mut hull) == 3
+    assert hull[1].d == 8.0 && hull[2].d == 7.0
+    c.stride1_hi = 63
+    assert curve_hull(c, mut hull) == 2
+    assert hull[1].d == 5.0
+}

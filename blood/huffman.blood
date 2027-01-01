@@ -1,0 +1,852 @@
+namespace velvet
+
+/// Division of one granule into pair regions and quads.
+@derive(Copy, Eq)
+priv struct Coding {
+    big_values: u64 = 0
+    quads: u64 = 0
+    region0: u8 = 0
+    region1: u8 = 0
+    table: [u8; 3] = [0; 3]
+    quad_table: u8 = 0
+    bits: u64 = 0
+}
+
+// Pair lengths with signs. The last lane counts values needing linbits.
+// Even a complete granule fits in each u16 lane.
+priv const HUFF_LANES: [u64; 16] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 0]
+priv const HUFF_LANE: [u8; 32] = [
+    0, 0, 1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 12,
+    13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14,
+]
+
+priv struct Packed {
+    escape: [u64; 256]
+    w4: [simd<u16, 16>; 256]
+    len_sign: [[u8; 256]; 18]
+    small: [simd<u16, 16>; 4]
+    quad: [u32; 16]
+}
+
+priv const PACKED_TABLE: Packed = Packed.build()
+
+@inline(always)
+pub fn Packed.new() -> Packed { PACKED_TABLE }
+
+priv fn Packed.build() -> Packed {
+    // Above 15, only the base lengths of books 16 and 24 and their
+    // escape count are needed. The three columns fit in one scalar load.
+    let escape = [0u64; 256]
+    let w4 = [std.simd.u16x16.splat(0); 256]
+    let len_sign = [[0u8; 256]; 18]
+    for i in 0..256 {
+        let signs = (if i >= 16 { 1u8 } else { 0 }) + (if i % 16 > 0 { 1u8 } else { 0 })
+        for b in 0..18 {
+            len_sign[b][i] = HUFF_LEN[b][i] + signs
+        }
+        let row = [0u16; 16]
+        for j in 0..15 {
+            row[j] = len_sign[HUFF_LANES[j]][i].to_u16()
+        }
+        if i >= 240 { row[15] += 1 }
+        if i % 16 == 15 { row[15] += 1 }
+        escape[i] = row[13].to_u64() | (row[14].to_u64() << 16) | (row[15].to_u64() << 32)
+        w4[i] = std.simd.u16x16.from_array(row)
+    }
+    let small = [w4[0], w4[1], w4[16], w4[17]]
+    let quad = [0u32; 16]
+    for i in 0..16 {
+        let ones = i.popcount().to_u32()
+        quad[i] = (QUAD_LEN[0][i].to_u32() + ones) | ((QUAD_LEN[1][i].to_u32() + ones) << 16)
+    }
+    Packed { escape, w4, len_sign, small, quad }
+}
+
+@inline(always) @overflow(wrap)
+priv fn huff_escape(a: u64, b: u64, escapes: u64, m: u16) -> (u8, u64) {
+    let books16 = [16u8, 16, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 23]
+    let books24 = [24u8, 24, 24, 24, 24, 25, 26, 27, 28, 29, 30, 30, 31, 31]
+    let bits = std.num.min(16 - (m - 15).leading_zeros().to_u64(), 13)
+    let t16 = books16[bits]
+    let t24 = books24[bits]
+    let c16 = a + LINBITS[t16.to_u64() & 31].to_u64() * escapes
+    let c24 = b + LINBITS[t24.to_u64() & 31].to_u64() * escapes
+    if c24 < c16 { (t24, c24) } else { (t16, c16) }
+}
+
+// Put the table number below the cost, so ties go to the lower number.
+@inline(always)
+priv fn huff_cost(s: simd<u16, 16>, lane: u64, table: u64) -> u64 {
+    (s.lane(lane).to_u64() << 8) | table
+}
+
+@inline(always) @overflow(wrap)
+priv fn huff_best(s: simd<u16, 16>, m: u16) -> (u8, u64) {
+    if m == 0 { return (0, 0) }
+    if m <= 7 {
+        // Each non-escape book is a candidate for a fixed range of peaks.
+        // Mark other lanes as too expensive, then take the first minimum.
+        let low = std.simd.u16x16.from_array([1, 1, 1, 1, 1, 3, 3, 3, 4, 4, 4, 6, 6, 8, 8, 8])
+        let high = std.simd.u16x16.from_array([1, 2, 2, 3, 3, 5, 5, 5, 7, 7, 7, 7, 7, 7, 7, 7])
+        let peak = std.simd.u16x16.splat(m)
+        let invalid = (peak < low) | (peak > high)
+        let ok = std.simd.u16x16.select(invalid, std.simd.u16x16.splat(65535), s)
+        let bits = huff_min_cost(ok)
+        let winners = std.simd.boolx16.bitmask(ok == std.simd.u16x16.splat(bits))
+        return (HUFF_LANES[winners.trailing_zeros().to_u64() & 15].to_u8(), bits.to_u64())
+    }
+    let esc = s.lane(15).to_u64()
+    let a = s.lane(13).to_u64()
+    let d = s.lane(14).to_u64()
+    if m > 15 { return huff_escape(a, d, esc, m) }
+    let b = std.num.min(huff_cost(s, 11, 13), huff_cost(s, 12, 15))
+    b = std.num.min(b, ((a + esc) << 8) | 16)
+    b = std.num.min(b, ((d + 4 * esc) << 8) | 24)
+    (b.to_u8(), b >> 8)
+}
+
+@inline(always)
+priv fn huff_lower(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    std.simd.u16x16.select(a < b, a, b)
+}
+
+// Lower bound for a band in a larger region. Any book covering the
+// maximum is possible, including books outside huff_best's candidates.
+@inline(always)
+priv fn huff_least(s: simd<u16, 16>, m: u16) -> u64 {
+    if m == 0 { return 0 }
+    if m >= 15 { return huff_best(s, m).1 }
+    let limit = std.simd.u16x16.from_array([1, 2, 2, 3, 3, 5, 5, 5, 7, 7, 7, 15, 15, 15, 15, 0])
+    let v = std.simd.u16x16.select(limit < std.simd.u16x16.splat(m), std.simd.u16x16.splat(65535), s)
+    huff_min_cost(v).to_u64()
+}
+
+@inline(always)
+priv fn huff_min_cost(v: simd<u16, 16>) -> u16 {
+    let a = std.simd.u32x8.from_u8_bits(v.to_u8_bits())
+    let lo = a & std.simd.u32x8.splat(65535)
+    let hi = a >> std.simd.u32x8.splat(16)
+    std.simd.u32x8.reduce_min(std.simd.u32x8.min(lo, hi)).to_u16()
+}
+
+@inline(always)
+priv fn huff_index(x: u16, y: u16) -> u64 {
+    (std.num.min(x, 15).to_u64() << 4) | std.num.min(y, 15).to_u64()
+}
+
+@inline(always) @overflow(wrap)
+priv fn Packed.sum_all(p: Packed, ix: [u16]) -> (simd<u16, 16>, u16) {
+    let a = std.simd.u16x16.splat(0)
+    let b = a
+    let m: u16 = 0
+    for j in 0..ix.len() / 4 {
+        let i = j * 4
+        let x = ix[i]
+        let y = ix[i + 1]
+        let z = ix[i + 2]
+        let t = ix[i + 3]
+        m = std.num.max(m, std.num.max(std.num.max(x, y), std.num.max(z, t)))
+        a += p.w4[huff_index(x, y) & 255]
+        b += p.w4[huff_index(z, t) & 255]
+    }
+    let i = ix.len() & ~3u64
+    if i + 2 <= ix.len() {
+        m = std.num.max(m, std.num.max(ix[i], ix[i + 1]))
+        a += p.w4[huff_index(ix[i], ix[i + 1])]
+    }
+    (a + b, m)
+}
+
+@overflow(wrap)
+pub fn Packed.best_table_with_max(p: Packed, ix: [u16], max: u16) -> (u8, u64) {
+    if max == 0 { return (0, 0) }
+    if max > 15 {
+        let s: u64 = 0
+        for i in 0..ix.len() / 2 {
+            s += p.escape[huff_index(ix[2 * i], ix[2 * i + 1]) & 255]
+        }
+        return huff_escape(s & 65535, (s >> 16) & 65535, s >> 32, max)
+    }
+    let s = std.simd.u16x16.splat(0)
+    for i in 0..ix.len() / 2 {
+        let k = ((ix[2 * i] << 4) | ix[2 * i + 1]) & 255
+        s += p.w4[k.to_u64()]
+    }
+    huff_best(s, max)
+}
+
+pub fn Packed.best_table(p: Packed, ix: [u16]) -> (u8, u64) {
+    let s = p.sum_all(ix)
+    let m = if ix.len() % 2 == 0 { s.1 } else { std.num.max(s.1, ix[ix.len() - 1]) }
+    huff_best(s.0, m)
+}
+
+@overflow(wrap)
+pub fn Packed.pair_bits(p: Packed, ix: [u16], table: u8) -> u64 {
+    if table == 0 { return 0 }
+    let book = HUFF_BOOK[table.to_u64()].to_u64()
+    let n: u64 = 0
+    if table < 16 {
+        for i in 0..ix.len() / 2 {
+            let k = ((ix[2 * i] << 4) | ix[2 * i + 1]) & 255
+            n += p.len_sign[book][k.to_u64()].to_u64()
+        }
+    } else {
+        let esc: u64 = 0
+        for i in 0..ix.len() / 2 {
+            let x = ix[2 * i]
+            let y = ix[2 * i + 1]
+            n += p.len_sign[book][huff_index(x, y)].to_u64()
+            if x >= 15 { esc += 1 }
+            if y >= 15 { esc += 1 }
+        }
+        n += LINBITS[table.to_u64()].to_u64() * esc
+    }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn can_code(table: u8, max: u16) -> bool {
+    if table >= 16 {
+        max < 15u16 + (1u16 << LINBITS[table.to_u64()])
+    } else {
+        max < std.num.max(HUFF_SIDE[table.to_u64()].to_u16(), 1)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn huff_quad(ix: [u16], i: u64) -> u64 {
+    (((ix[i] << 3) | (ix[i + 1] << 2) | (ix[i + 2] << 1) | ix[i + 3]) & 15).to_u64()
+}
+
+@overflow(wrap)
+pub fn Packed.bits_near(p: Packed, ix: [u16], table: Option<u8>) -> u64 {
+    if table is .Some(t) {
+        if t == 0 {
+            let m: u16 = 0
+            for v in ix { m = std.num.max(m, v) }
+            return if m == 0 { p.pair_bits(ix, 0) } else { p.best_table_with_max(ix, m).1 }
+        }
+        let book = HUFF_BOOK[t.to_u64()].to_u64()
+        let ls256 = p.len_sign[book]
+        let pairs = ix.len() / 2
+        if t < 16 {
+            let limit = std.num.max(HUFF_SIDE[t.to_u64()].to_u16(), 1)
+            let m: u16 = 0
+            let n: u64 = 0
+            for i in 0..pairs {
+                let x = ix[2 * i]
+                let y = ix[2 * i + 1]
+                m = std.num.max(m, std.num.max(x, y))
+                n += ls256[((x.to_u64() << 4) | y.to_u64()) & 255].to_u64()
+            }
+            if m < limit { return n }
+            return p.best_table_with_max(ix, m).1
+        }
+        let limit = 15u16 + (1u16 << LINBITS[t.to_u64()])
+        let m: u16 = 0
+        let n: u64 = 0
+        let esc: u64 = 0
+        for i in 0..pairs {
+            let x = ix[2 * i]
+            let y = ix[2 * i + 1]
+            m = std.num.max(m, std.num.max(x, y))
+            n += ls256[huff_index(x, y) & 255].to_u64()
+            if x >= 15 { esc += 1 }
+            if y >= 15 { esc += 1 }
+        }
+        if m < limit { return n + LINBITS[t.to_u64()].to_u64() * esc }
+        return p.best_table_with_max(ix, m).1
+    }
+    let sum: u64 = 0
+    let seen: u16 = 0
+    for j in 0..ix.len() / 4 {
+        let i = j * 4
+        seen |= ix[i] | ix[i + 1] | ix[i + 2] | ix[i + 3]
+        sum += p.quad[huff_quad(ix, i)].to_u16().to_u64()
+    }
+    let i = ix.len() & ~3u64
+    if i < ix.len() {
+        let k: u64 = 0
+        while i < ix.len() {
+            seen |= ix[i]
+            k = (k << 1) | ix[i].to_u64()
+            i += 1
+        }
+        sum += p.quad[k & 15].to_u16().to_u64()
+    }
+    if seen <= 1 { sum } else { p.best_table(ix).1 }
+}
+
+@inline(always) @overflow(wrap)
+pub fn Packed.zero_bits(p: Packed, len: u64, table: Option<u8>) -> u64 {
+    if table is .Some(t) {
+        if t == 0 { return 0 }
+        return (len / 2) * p.len_sign[HUFF_BOOK[t.to_u64()].to_u64()][0].to_u64()
+    }
+    ((len + 3) / 4) * QUAD_LEN[0][0].to_u64()
+}
+
+priv const HUFF_NEVER: u16 = 0x8000
+priv const HUFF_NONE: u64 = 1 << 28
+priv const HUFF_FIXED: [u64; 3] = [0, 36, 576]
+
+// Skip the zero tail, then the tail made up entirely of zeros and ones.
+// Both cuts must fall on pair boundaries.
+@inline(always) @overflow(wrap)
+priv fn huff_extent(ix: [u16; 576], end: u64, limit: u16) -> u64 {
+    let i = end
+    let bound = std.simd.u16x16.splat(limit)
+    while i >= 16 {
+        let v = std.simd.u16x16.load_slice(ix, i - 16)
+        let mask = std.simd.boolx16.bitmask(v > bound)
+        if mask != 0 {
+            let lines = 32 - mask.leading_zeros().to_u64()
+            return i - 16 + ((lines + 1) & ~1u64)
+        }
+        i -= 16
+    }
+    while i > 0 && ix[i - 1] <= limit { i -= 1 }
+    (i + 1) & ~1u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn huff_bands(e: [u64], end: u64) -> u64 {
+    let i: u64 = 0
+    while e[i] < end { i += 1 }
+    i
+}
+
+priv struct HuffPrefix {
+    sums: [simd<u16, 16>; 24]
+    least: [u64; 24] = [0; 24]
+    peak: [u16; 24] = [0; 24]
+    max_to: [u16; 24] = [0; 24]
+    max_from: [u16; 24] = [0; 24]
+}
+
+// All values through the last pair containing a value above one. The
+// final band may be partial. Prefix differences price a region at once.
+@inline(always) @overflow(wrap)
+priv fn huff_prefix(p: Packed, ix: [u16; 576], e: [u64], first: u64, below: u64) -> HuffPrefix {
+    let a = HuffPrefix { sums: [std.simd.u16x16.splat(0); 24] }
+    for i in 0..below {
+        let band = p.sum_all(ix[e[i]..std.num.min(e[i + 1], first)])
+        a.peak[i] = band.1
+        a.max_to[i + 1] = std.num.max(a.max_to[i], band.1)
+        a.sums[i + 1] = a.sums[i] + band.0
+        a.least[i + 1] = a.least[i] + huff_least(band.0, band.1)
+    }
+    for rev in 0..below {
+        let i = below - 1 - rev
+        a.max_from[i] = std.num.max(a.peak[i], a.max_from[i + 1])
+    }
+    a
+}
+
+// Without a quad tail, try region boundaries in increasing order, even
+// when the last region is empty. This order decides ties.
+@overflow(wrap)
+priv fn huff_pairs(p: Packed, ix: [u16; 576], edges: [u64], big: u64) -> Coding {
+    if big == 0 { return Coding {} }
+    if edges.len() == 0 {
+        let cut = std.num.min(big, 36)
+        let a = p.best_table(ix[0..cut])
+        let b = p.best_table(ix[cut..big])
+        return Coding { big_values: big / 2, table: [a.0, b.0, 0], bits: a.1 + b.1 }
+    }
+    let bands = huff_bands(edges, big)
+    let a = huff_prefix(p, ix, edges, big, bands)
+    let last = [(0u8, 0u64); 23]
+    for b in 2..bands {
+        last[b] = huff_best(a.sums[bands] - a.sums[b], a.max_from[b])
+    }
+    let c = Coding { big_values: big / 2, bits: HUFF_NONE }
+    for r0 in 1..=std.num.min(16u64, bands) {
+        let f = huff_best(a.sums[r0], a.max_to[r0])
+        let extra = f.1 - a.least[r0]
+        if extra + a.least[bands] >= c.bits { continue }
+        let m: u16 = 0
+        for r1 in 1..=std.num.min(8u64, 22 - r0) {
+            let b = std.num.min(r0 + r1, bands)
+            if r0 < b { m = std.num.max(m, a.peak[b - 1]) }
+            if extra + a.least[b] + last[b].1 < c.bits {
+                let mid = huff_best(a.sums[b] - a.sums[r0], m)
+                let bits = f.1 + mid.1 + last[b].1
+                if bits < c.bits {
+                    c.bits = bits
+                    c.region0 = (r0 - 1).to_u8()
+                    c.region1 = (r1 - 1).to_u8()
+                    c.table = [f.0, mid.0, last[b].0]
+                }
+            }
+            if b == bands { break }
+        }
+    }
+    c
+}
+
+// A quad start k is line first + 2*k. Moving back by a pair alternates
+// between two quad alignments. Both books accumulate in one word.
+// Keep the minimum, its table number and the leading pair together. This
+// lets both the search and the final table choice reuse this single pass.
+@inline(always) @overflow(wrap)
+priv fn quad_entry(both: u32, pair: u32) -> u32 {
+    let a = both & 65535
+    let b = both >> 16
+    std.num.min(a, b) | (pair << 16) | (if b < a { 1u32 << 18 } else { 0 })
+}
+
+@overflow(wrap)
+priv fn huff_quads(p: Packed, ix: [u16; 576], first: u64, end: u64) -> [u32; 289] {
+    let q = [0u32; 289]
+    let next: u32 = 0
+    let after: u32 = 0
+    let tail: u32 = 0
+    let k = (end - first) / 2
+    let data = ix[first..end]
+    // No padding fits beyond the last pair, so this alignment is invalid.
+    if end == 576 && k > 0 {
+        k -= 1
+        tail = ((ix[574] << 1) | ix[575]).to_u32()
+        next = 0x80008000
+        q[k] = quad_entry(next, tail)
+    }
+    while k > 0 {
+        k -= 1
+        let pair = ((data[2 * k] << 1) | data[2 * k + 1]).to_u32()
+        let cost = after + p.quad[(((pair << 2) | tail) & 15).to_u64()]
+        tail = pair
+        after = next
+        next = cost
+        q[k] = quad_entry(cost, pair)
+    }
+    q
+}
+
+priv struct HuffStarts {
+    to_edge: [simd<u16, 16>; 24]
+    cheapest: [simd<u16, 16>; 24]
+    count: [u64; 24] = [0; 24]
+    start: [u64; 24] = [0; 24]
+    stop: [u64; 24] = [0; 24]
+    zero: [u16; 24] = [HUFF_NEVER; 24]
+    empty: [bool; 24] = [false; 24]
+}
+
+// A start on an edge belongs to the band ending there. Track the best
+// combined price for every table and, separately, for table zero.
+@inline(always) @overflow(wrap)
+priv fn huff_starts(p: Packed, e: [u64], first: u64, end: u64,
+                    low: u64, high: u64, below: u64, q: [u32; 289], mut a: HuffPrefix) -> HuffStarts {
+    let pairs = std.simd.u16x16.splat(0)
+    let never = std.simd.u16x16.splat(65535)
+    let s = HuffStarts { to_edge: [pairs; 24], cheapest: [never; 24] }
+    let k: u64 = 0
+    let count: u64 = 0
+    for c in low..=high {
+        let before = count
+        s.to_edge[c] = pairs
+        s.count[c] = count
+        let last = (std.num.min(e[c + 1], end) - first) / 2
+        s.start[c] = k + 1
+        s.stop[c] = last
+        let here = never
+        if c == low && first > 0 {
+            s.start[c] = k
+            here = std.simd.u16x16.splat(q[k].to_u16())
+        }
+        let z = HUFF_NEVER
+        while k < last {
+            let v = ((q[k] >> 16) & 3).to_u64()
+            k += 1
+            if v > 0 { count += 1 }
+            pairs += p.small[v]
+            here = huff_lower(here, pairs + std.simd.u16x16.splat(q[k].to_u16()))
+            if count == before { z = std.num.min(z, q[k].to_u16()) }
+        }
+        s.cheapest[c] = here
+        s.zero[c] = z
+        s.empty[c] = before == count
+        if c < below {
+            let all = (pairs - s.to_edge[c]) + (a.sums[below] - a.sums[c])
+            a.least[c + 1] = a.least[c] + huff_least(all, a.peak[c])
+        } else if c < high {
+            let m: u16 = if count > before { 1 } else { 0 }
+            a.least[c + 1] = a.least[c] + huff_least(pairs - s.to_edge[c], m)
+        }
+    }
+    s
+}
+
+// Quad costs are included in every candidate lane. The last lane
+// counts escapes, which only occur before the quad search starts.
+@inline(always)
+priv fn huff_tail(v: simd<u16, 16>) -> simd<u16, 16> {
+    let mask = std.simd.u16x16.from_array([
+        65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535,
+        65535, 65535, 65535, 65535, 65535, 65535, 65535, 0,
+    ])
+    v & mask
+}
+
+@inline(always) @overflow(wrap)
+priv fn huff_small(run: simd<u16, 16>, edge: simd<u16, 16>, zero: u16) -> (u8, u64) {
+    let z = if zero < HUFF_NEVER { zero.to_u64() } else { HUFF_NONE }
+    if run.lane(0) >= HUFF_NEVER { return (0, z) }
+    let best = huff_best(run - edge, 1)
+    if z <= best.1 { (0, z) } else { best }
+}
+
+@inline(always) @overflow(wrap)
+priv fn HuffStarts.zeros(s: HuffStarts, from: u64, to: u64) -> u16 {
+    let z = HUFF_NEVER
+    for c in from..=to {
+        z = std.num.min(z, s.zero[c])
+        if !s.empty[c] { break }
+    }
+    z
+}
+
+@derive(Copy)
+priv struct HuffWinner {
+    bits: u64 = HUFF_NONE
+    table: [u8; 3] = [0; 3]
+    regions: u64 = 0
+    r0: u64 = 0
+    r1: u64 = 0
+    from: u64 = 0
+    to: u64 = 0
+}
+
+@inline(always) @overflow(wrap)
+priv fn huff_first(a: HuffPrefix, s: HuffStarts, r0: u64, below: u64) -> (u8, u64) {
+    if r0 < below { return huff_best(a.sums[r0], a.max_to[r0]) }
+    let m = if s.count[r0] > 0 { std.num.max(a.max_to[below], 1u16) } else { a.max_to[below] }
+    huff_best(a.sums[below] + s.to_edge[r0], m)
+}
+
+// All starts are considered together. Only the last region depends on
+// the start. For each possible third region, cache its best cost and a
+// suffix minimum including lower bounds on the first two regions.
+@overflow(wrap)
+priv fn huff_regions(a: HuffPrefix, s: HuffStarts, below: u64, low: u64, high: u64,
+                     most: u64, quad_only: u16) -> HuffWinner {
+    let total = a.sums[below]
+    let last = [(0u8, HUFF_NONE); 24]
+    let bound = [HUFF_NONE; 25]
+    let ll = [HUFF_NONE; 24]
+    let never = std.simd.u16x16.splat(65535)
+    let run = never
+    let z = HUFF_NEVER
+    let b = high
+    while b >= std.num.max(below, 2u64) {
+        run = huff_lower(run, s.cheapest[b])
+        z = if s.empty[b] { std.num.min(s.zero[b], z) } else { s.zero[b] }
+        last[b] = huff_small(run, s.to_edge[b], z)
+        ll[b] = a.least[b] + last[b].1
+        bound[b] = std.num.min(bound[b + 1], ll[b])
+        b -= 1
+    }
+    for c in low..=b { run = huff_lower(run, s.cheapest[c]) }
+    let any = huff_tail(run)
+    while b >= 2 {
+        last[b] = huff_best((total - a.sums[b]) + any, a.max_from[b])
+        ll[b] = a.least[b] + last[b].1
+        bound[b] = std.num.min(bound[b + 1], ll[b])
+        b -= 1
+    }
+
+    // Strict improvements only. Quads alone win ties, followed by three,
+    // two and one region, with the earlier boundaries tried first.
+    let best = HuffWinner {}
+    if below == 0 { best.bits = quad_only.to_u64() }
+    let one = huff_best(total, a.max_to[below]).1
+    let floor = a.least[below]
+    let firsts = [(0u8, HUFF_NONE); 17]
+    let rest = [0u64; 17]
+    let limit = std.num.min(most, high)
+    for r0 in 1..=limit {
+        if r0 >= below {
+            if one + bound[r0 + 1] - floor >= best.bits { continue }
+        } else if bound[r0 + 1] >= best.bits { continue }
+        let f = huff_first(a, s, r0, below)
+        firsts[r0] = f
+        let extra = f.1 - a.least[r0]
+        if extra + bound[r0 + 1] >= best.bits { continue }
+        let m: u16 = 0
+        for cut in (r0 + 1)..=std.num.min(r0 + 8, high) {
+            m = std.num.max(m, a.peak[cut - 1])
+            let mid = (0u8, 0u64)
+            if r0 >= below {
+                if extra + ll[cut] >= best.bits { continue }
+                if s.count[cut] != s.count[r0] {
+                    mid = huff_best(s.to_edge[cut] - s.to_edge[r0], 1)
+                }
+            } else if cut < below {
+                if extra + ll[cut] >= best.bits { continue }
+                mid = huff_best(a.sums[cut] - a.sums[r0], m)
+            } else {
+                let rem = total - a.sums[r0]
+                if rest[r0] == 0 { rest[r0] = huff_best(rem, a.max_from[r0]).1 }
+                if f.1 + rest[r0] + ll[cut] - floor >= best.bits { continue }
+                mid = huff_best(rem + s.to_edge[cut], a.max_from[r0])
+            }
+            let bits = f.1 + mid.1 + last[cut].1
+            if bits < best.bits {
+                best = HuffWinner {
+                    bits, table: [f.0, mid.0, last[cut].0], regions: 3,
+                    r0, r1: cut - r0, from: std.num.max(cut, low), to: high,
+                }
+            }
+        }
+    }
+
+    // With two regions the second may cover at most eight bands.
+    run = never
+    let done = low
+    for r0 in 1..=limit {
+        let to = std.num.min(r0 + 7, high)
+        if to < low { continue }
+        if r0 >= below {
+            if one + a.least[r0] - floor >= best.bits { continue }
+        } else {
+            while done <= to {
+                run = huff_lower(run, s.cheapest[done])
+                done += 1
+            }
+            if a.least[low] >= best.bits || run.lane(0) >= HUFF_NEVER { continue }
+        }
+        let f = firsts[r0]
+        if f.1 == HUFF_NONE { f = huff_first(a, s, r0, below) }
+        let second = (0u8, 0u64)
+        if r0 >= below {
+            if f.1 >= best.bits { continue }
+            let here = s.cheapest[r0]
+            for i in (r0 + 1)..=to { here = huff_lower(here, s.cheapest[i]) }
+            second = huff_small(here, s.to_edge[r0], s.zeros(r0, to))
+        } else {
+            if f.1 + a.least[low] - a.least[r0] >= best.bits { continue }
+            let rem = total - a.sums[r0]
+            if rest[r0] == 0 { rest[r0] = huff_best(rem, a.max_from[r0]).1 }
+            if f.1 + rest[r0] >= best.bits { continue }
+            second = huff_best(rem + huff_tail(run), a.max_from[r0])
+        }
+        let bits = f.1 + second.1
+        if bits < best.bits {
+            best = HuffWinner {
+                bits, table: [f.0, second.0, 0], regions: 2,
+                r0, from: std.num.max(r0, low), to,
+            }
+        }
+    }
+
+    let to = std.num.min(most - 1, high)
+    if to >= low && one < best.bits {
+        run = s.cheapest[low]
+        for i in (low + 1)..=to { run = huff_lower(run, s.cheapest[i]) }
+        let only = (0u8, HUFF_NONE)
+        if below == 0 {
+            only = huff_small(run, s.to_edge[0], s.zeros(0, to))
+        } else if run.lane(0) < HUFF_NEVER {
+            only = huff_best(total + huff_tail(run), a.max_to[below])
+        }
+        if only.1 < best.bits {
+            best = HuffWinner { bits: only.1, table: [only.0, 0, 0], regions: 1, from: low, to }
+        }
+    }
+    best
+}
+
+// Recover the earliest cheapest start for the winning last table.
+// Table zero can extend across bands until the first nonzero pair.
+@overflow(wrap)
+priv fn huff_start(p: Packed, first: u64, low: u64,
+                   q: [u32; 289], s: HuffStarts, best: HuffWinner) -> u64 {
+    if best.regions == 0 { return 0 }
+    let t = best.table[best.regions - 1]
+    let lane = HUFF_LANE[t.to_u64()].to_u64()
+    let c = best.from
+    if t > 0 {
+        for b in (best.from + 1)..=best.to {
+            if s.cheapest[b].lane(lane) < s.cheapest[c].lane(lane) { c = b }
+        }
+    }
+    let k0 = s.start[c]
+    let k1 = if t > 0 { s.stop[c] } else { s.stop[best.to] }
+    let base = if c > low || first == 0 { k0 - 1 } else { k0 }
+    let sum = s.to_edge[c].lane(lane).to_u64()
+    let least = HUFF_NONE
+    let at: u64 = 0
+    for k in base..=k1 {
+        let cost = sum + q[k].to_u16().to_u64()
+        if k >= k0 && q[k].to_u16() < HUFF_NEVER && cost < least {
+            least = cost
+            at = k
+        }
+        if k < k1 {
+            let v = ((q[k] >> 16) & 3).to_u64()
+            if t == 0 {
+                if v > 0 { break }
+            } else {
+                sum += p.small[v].lane(lane).to_u64()
+            }
+        }
+    }
+    at
+}
+
+// Count both quad books in one pass at a fixed pair/quad split.
+@inline(never) @overflow(wrap)
+priv fn huff_at(packed: Packed, ix: [u16; 576], edges: [u64], big: u64, end: u64) -> Coding {
+    let c = huff_pairs(packed, ix, edges, big)
+    c.quads = (end - big + 3) / 4
+    let both: u32 = 0
+    for j in 0..c.quads { both += packed.quad[huff_quad(ix, big + 4 * j)] }
+    let a = both & 65535
+    let b = both >> 16
+    c.bits += std.num.min(a, b).to_u64()
+    if b < a { c.quad_table = 1 }
+    c
+}
+
+// At the last line of the granule a partial quad has no room for padding.
+// Move one pair into big_values but report the original tail length.
+@overflow(wrap)
+priv fn plan_first_tail(packed: Packed, ix: [u16; 576], edges: [u64]) -> (Coding, u64) {
+    let end = huff_extent(ix, 576, 0)
+    let first = huff_extent(ix, end, 1)
+    let tail = end - first
+    let big = if end == 576 && tail % 4 != 0 { first + 2 } else { first }
+    (huff_at(packed, ix, edges, big, end), tail)
+}
+
+@overflow(wrap)
+priv fn plan_fast(packed: Packed, ix: [u16; 576], edges: [u64]) -> Coding {
+    let end = huff_extent(ix, 576, 0)
+    let first = huff_extent(ix, end, 1)
+    let tail = end - first
+    if tail <= 24 && (end != 576 || tail % 4 == 0) {
+        return huff_at(packed, ix, edges, first, end)
+    }
+    plan_extent(packed, ix, edges, first, end)
+}
+
+@overflow(wrap)
+priv fn plan(packed: Packed, ix: [u16; 576], edges: [u64]) -> Coding {
+    let end = huff_extent(ix, 576, 0)
+    let first = huff_extent(ix, end, 1)
+    plan_extent(packed, ix, edges, first, end)
+}
+
+@overflow(wrap)
+priv fn plan_extent(packed: Packed, ix: [u16; 576], edges: [u64], first: u64, end: u64) -> Coding {
+    if first == end { return huff_pairs(packed, ix, edges, end) }
+    let q = huff_quads(packed, ix, first, end)
+    let e: [u64] = if edges.len() == 0 { HUFF_FIXED[0..3] } else { edges }
+    let most: u64 = if edges.len() == 0 { 1 } else { 16 }
+    let below = huff_bands(e, first)
+    let low = std.num.max(below, 1) - 1
+    let high = huff_bands(e, end) - 1
+    let a = huff_prefix(packed, ix, e, first, below)
+    let s = huff_starts(packed, e, first, end, low, high, below, q, mut a)
+    let best = huff_regions(a, s, below, low, high, most, q[0].to_u16())
+    let start = huff_start(packed, first, low, q, s, best)
+    let big = first + 2 * start
+    let quads = (end - big + 3) / 4
+    let c = Coding { big_values: big / 2, quads, table: best.table, bits: best.bits }
+    c.quad_table = (q[start] >> 18).to_u8()
+    if best.regions == 1 {
+        c.region0 = (huff_bands(e, big) - 1).to_u8()
+    } else if best.regions > 1 {
+        c.region0 = (best.r0 - 1).to_u8()
+        let r1 = if best.regions == 2 { huff_bands(e, big) - best.r0 } else { best.r1 }
+        c.region1 = (r1 - 1).to_u8()
+    }
+    c
+}
+
+/// Write pair codes and quad codes, appending signs only for nonzero values.
+@overflow(wrap)
+priv fn write_huffman(mut w: BitWriter, neg: [u8; 576], ix: [u16], c: Coding, edges: [u64]) {
+    let big = c.big_values * 2
+    let cuts = [std.num.min(36u64, big), big, big]
+    if edges.len() > 0 {
+        let a = c.region0.to_u64() + 1
+        cuts[0] = std.num.min(edges[a], big)
+        cuts[1] = std.num.min(edges[std.num.min(a + c.region1.to_u64() + 1, 22)], big)
+    }
+    let i: u64 = 0
+    for r in 0..3 {
+        let t = c.table[r].to_u64()
+        if t == 0 {
+            i = cuts[r]
+            continue
+        }
+        let book = HUFF_BOOK[t].to_u64()
+        let lin = LINBITS[t].to_u32()
+        let codes = HUFF_CODE[book]
+        let lens = HUFF_LEN[book]
+        let limit = cuts[r]
+        if lin == 0 {
+            while i < limit {
+                let a = ix[i]
+                let b = ix[i + 1]
+                let k = ((a.to_u64() << 4) | b.to_u64()) & 255
+                let value = codes[k].to_u32()
+                let bits = lens[k].to_u32()
+                let sa: u32 = if a != 0 { 1 } else { 0 }
+                let sb: u32 = if b != 0 { 1 } else { 0 }
+                value = (value << sa) | (neg[i].to_u32() & sa)
+                value = (value << sb) | (neg[i + 1].to_u32() & sb)
+                w.put(value, bits + sa + sb)
+                i += 2
+            }
+        } else {
+            while i < limit {
+                let a = ix[i]
+                let b = ix[i + 1]
+                let k = huff_index(a, b)
+                let value = codes[k].to_u32()
+                let bits = lens[k].to_u32()
+                if a >= 15 {
+                    value = (value << lin) | (a.to_u32() - 15)
+                    bits += lin
+                }
+                let sa: u32 = if a != 0 { 1 } else { 0 }
+                value = (value << sa) | (neg[i].to_u32() & sa)
+                bits += sa
+                // A second escape can push the total past 32 bits.
+                if b >= 15 {
+                    w.put(value, bits)
+                    value = b.to_u32() - 15
+                    bits = lin
+                }
+                let sb: u32 = if b != 0 { 1 } else { 0 }
+                value = (value << sb) | (neg[i + 1].to_u32() & sb)
+                w.put(value, bits + sb)
+                i += 2
+            }
+        }
+    }
+    let t = c.quad_table.to_u64()
+    let qcodes = QUAD_CODE[t]
+    let qlens = QUAD_LEN[t]
+    let qend = big + 4 * c.quads
+    while i < qend {
+        let v0 = ix[i].to_u32()
+        let v1 = ix[i + 1].to_u32()
+        let v2 = ix[i + 2].to_u32()
+        let v3 = ix[i + 3].to_u32()
+        let k = (((v0 << 3) | (v1 << 2) | (v2 << 1) | v3) & 15).to_u64()
+        let value = qcodes[k].to_u32()
+        let bits = qlens[k].to_u32() + v0 + v1 + v2 + v3
+        value = (value << v0) | (neg[i].to_u32() & v0)
+        value = (value << v1) | (neg[i + 1].to_u32() & v1)
+        value = (value << v2) | (neg[i + 2].to_u32() & v2)
+        value = (value << v3) | (neg[i + 3].to_u32() & v3)
+        w.put(value, bits)
+        i += 4
+    }
+}

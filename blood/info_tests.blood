@@ -1,0 +1,56 @@
+namespace velvet
+
+test "seek table, CRC, and one byte less for CBR" {
+    let sizes = Sizes.new()
+    for _ in 0..12 { sizes.push(576) }
+    for cbr in [Option.Some(128u32), .None] {
+        let info = Info {
+            header: [0xff, 0xfb, 8, 0x44], cbr, quality: 100, abr: .None,
+            sample_rate: 32000, side: 32, audio: 12 * 576, crc: 0, samples: 12500,
+            delay: DELAY, lowpass: 16000.0,
+        }
+        let f = info.frame(sizes, KBPS, true)
+        let length = f.len().to_u32() + 12 * 576 - if cbr.is_some() { 1 } else { 0 }
+        assert std.bytes.load_u32_be(f, 44) == 12
+        assert std.bytes.load_u32_be(f, 48) == length
+        assert std.bytes.load_u32_be(f, 156 + 28) == length
+        assert std.bytes.load_u16_be(f, 156 + 34) == crc16(0, f[0..156 + 34])
+        assert f.len() == info.frame(sizes, KBPS, false).len()
+        for percent in 0..100 {
+            let before = f.len() + 576 * (percent * 12 / 100)
+            assert f[52 + percent].to_u64() == before * 256 / (f.len() + 12 * 576)
+        }
+    }
+}
+
+test "grouped seek positions account for an incomplete last group" {
+    let sizes = Sizes { most: 4 }
+    for _ in 0..11 { sizes.push(500) }
+    assert sizes.stride == 4 && sizes.groups.len() == 3
+    let info = Info {
+        header: [0xff, 0xfb, 0, 0x44], cbr: .None, quality: 80, abr: .None,
+        sample_rate: 44100, side: 32, audio: 5500, crc: 0, samples: 10100,
+        delay: DELAY, lowpass: 16000.0,
+    }
+    let f = info.frame(sizes, KBPS, true)
+    for i in 0..100 {
+        assert f[52 + i].to_u64() == (f.len() + 500 * (i * 11 / 100)) * 256 / (f.len() + 5500)
+    }
+}
+
+test "all CBR bitrates retain header size when patched" {
+    for rate in [32000u32, 44100, 48000] {
+        for side in [17u64, 32] {
+            for kbps in KBPS {
+                let i = Info {
+                    header: [0xff, 0xfb, 0, 0x44], cbr: .Some(kbps), quality: 100, abr: .None,
+                    sample_rate: rate, side, audio: 0, crc: 0, samples: 0, delay: DELAY, lowpass: 16000.0,
+                }
+                let f = i.frame(Sizes.new(), KBPS, true)
+                assert f.len() == i.frame(Sizes.new(), KBPS, false).len()
+                assert f.len() == (144000 * kbps / rate).to_u64()
+                assert KBPS[(f[2] >> 4).to_u64() - 1] == kbps
+            }
+        }
+    }
+}

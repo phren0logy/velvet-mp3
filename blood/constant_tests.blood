@@ -1,0 +1,294 @@
+namespace velvet
+
+test "total order key matches ieee f32 total_cmp" {
+    let vals = [
+        std.f32.from_bits(0xffc00001u32), // -NaN
+        std.f32.NEG_INFINITY,
+        -2.0f32,
+        -1.0f32,
+        std.f32.from_bits(0x80000000u32), // -0.0
+        0.0f32,
+        1.0f32,
+        2.0f32,
+        std.f32.INFINITY,
+        std.f32.from_bits(0x7fc00001u32), // +NaN
+    ]
+    for i in 1..vals.len() {
+        assert const_f32_total_key(vals[i - 1]) < const_f32_total_key(vals[i])
+    }
+}
+
+test "saturating f32 to u64 matches rust cast" {
+    assert const_f32_to_u64_sat(std.f32.from_bits(0x7fc00000u32)) == 0
+    assert const_f32_to_u64_sat(-10.0f32) == 0
+    assert const_f32_to_u64_sat(std.f32.from_bits(0x80000000u32)) == 0
+    assert const_f32_to_u64_sat(0.0f32) == 0
+    assert const_f32_to_u64_sat(42.9f32) == 42
+    assert const_f32_to_u64_sat(std.f32.INFINITY) == std.u64.MAX
+    assert const_f32_to_u64_sat(18446744073709551616.0f32) == std.u64.MAX
+}
+
+test "prune points keeps silence and exact pareto frontier with stable ties" {
+    let pts: Vec<Point> = [
+        Point { level: 3, bytes: 10, distortion: 5.0 },
+        Point { level: 1, bytes: 10, distortion: 5.0 },
+        Point { level: 2, bytes: 12, distortion: 6.0 },
+        Point { level: 4, bytes: 12, distortion: 3.0 },
+        Point { level: 41, bytes: 0, distortion: 100.0 },
+        Point { level: 0, bytes: 0, distortion: 100.0 },
+    ]
+    const_prune_points(mut pts)
+    // bytes=0: silence (41) kept first; level 0 ties distortion=100 so dropped
+    // bytes=10: level 3 kept (appeared before level 1 -> stable insertion sort)
+    // bytes=12: level 4 kept (d=3 < 5); level 2 dropped (d=6 >= 5)
+    assert pts.len() == 3
+    assert pts[0].level == 41 && pts[0].bytes == 0
+    assert pts[1].level == 3 && pts[1].bytes == 10
+    assert pts[2].level == 4 && pts[2].bytes == 12
+}
+
+test "prune points infinity first flag matches rust" {
+    let pts: Vec<Point> = [
+        Point { level: 41, bytes: 0, distortion: std.f32.INFINITY },
+        Point { level: 5, bytes: 10, distortion: std.f32.INFINITY },
+        Point { level: 4, bytes: 20, distortion: 1.0 },
+    ]
+    const_prune_points(mut pts)
+    // Silence sets first=false while best_d stays INFINITY, so level 5 (d=INF) is dropped.
+    assert pts.len() == 2
+    assert pts[0].level == 41
+    assert pts[1].level == 4
+}
+
+test "combinations early return without pruning when fewer than two near levels" {
+    let tried = [
+        Level {
+            ms: false,
+            point: Point { level: 10, bytes: 20, distortion: 5.0 },
+            choice: [Choice { bits: 80, distortion: 2.5 }, Choice { bits: 80, distortion: 2.5 }],
+        },
+        Level {
+            ms: false,
+            point: Point { level: 41, bytes: 0, distortion: 100.0 },
+            choice: [Choice { bits: 0, distortion: 50.0 }, Choice { bits: 0, distortion: 50.0 }],
+        },
+    ]
+    let pts: Vec<Point> = []
+    let paths = combinations(tried, 10, mut pts)
+    // Unpruned, original order preserved.
+    assert pts.len() == 2
+    assert paths.len() == 2
+    assert pts[0].level == 10 && paths[0][0] == 0 && paths[0][1] == 0
+    assert pts[1].level == 41 && paths[1][0] == 1 && paths[1][1] == 1
+}
+
+test "combinations merges matching stereo mode and breaks near ties stably" {
+    // Levels 4 and 6 both have abs_diff(5) == 1; level 3 has diff 2; level 5 is at index 3 (diff 0).
+    // Stable insertion sort selects indices [3 (lvl 5), 0 (lvl 4), 1 (lvl 6)] — keeping 0 ahead of 1!
+    let tried = [
+        Level {
+            ms: true,
+            point: Point { level: 4, bytes: 10, distortion: 4.0 },
+            choice: [
+                Choice { bits: 40, distortion: 2.0 },
+                Choice { bits: 40, distortion: 2.0 },
+            ],
+        },
+        Level {
+            ms: true,
+            point: Point { level: 6, bytes: 6, distortion: 10.0 },
+            choice: [
+                Choice { bits: 24, distortion: 4.0 },
+                Choice { bits: 24, distortion: 6.0 },
+            ],
+        },
+        Level {
+            ms: false,
+            point: Point { level: 3, bytes: 12, distortion: 3.0 },
+            choice: [
+                Choice { bits: 48, distortion: 1.5 },
+                Choice { bits: 48, distortion: 1.5 },
+            ],
+        },
+        Level {
+            ms: true,
+            point: Point { level: 5, bytes: 8, distortion: 7.0 },
+            choice: [
+                Choice { bits: 32, distortion: 3.0 },
+                Choice { bits: 32, distortion: 4.0 },
+            ],
+        },
+    ]
+    let pts: Vec<Point> = []
+    let paths = combinations(tried, 5, mut pts)
+    // Verify sorted by bytes and strictly decreasing distortion (exact Pareto frontier).
+    assert pts.len() == paths.len()
+    for i in 1..pts.len() {
+        assert pts[i - 1].bytes <= pts[i].bytes
+        assert pts[i].distortion < pts[i - 1].distortion
+    }
+    // Check mixed choice: (part0 from idx 1: 24b d=4.0, part1 from idx 0: 40b d=2.0)
+    // = 64 bits = 8 bytes, d=6.0 -> beats idx 3 (8B, d=7.0) and dominates (0, 3) (9B, d=6.0)!
+    let found_mixed = false
+    for i in 0..pts.len() {
+        if pts[i].bytes == 8 && pts[i].distortion == 6.0f32 {
+            assert paths[i][0] == 1
+            assert paths[i][1] == 0
+            assert pts[i].level == 6
+            found_mixed = true
+        }
+    }
+    assert found_mixed
+}
+
+test "combinations does not mix different stereo modes" {
+    let tried = [
+        Level {
+            ms: false,
+            point: Point { level: 5, bytes: 10, distortion: 5.0 },
+            choice: [Choice { bits: 40, distortion: 1.0 }, Choice { bits: 40, distortion: 4.0 }],
+        },
+        Level {
+            ms: true,
+            point: Point { level: 6, bytes: 10, distortion: 5.0 },
+            choice: [Choice { bits: 40, distortion: 4.0 }, Choice { bits: 40, distortion: 1.0 }],
+        },
+    ]
+    let pts: Vec<Point> = []
+    let paths = combinations(tried, 5, mut pts)
+    // Only 1 entry per stereo mode, so no mixed (1.0 + 1.0 = 2.0) point may exist.
+    assert pts.len() == 1
+    assert pts[0].distortion == 5.0f32
+    assert paths[0][0] == 0 && paths[0][1] == 0
+}
+
+test "combinations_into reuses caller paths and points buffers with zero extra allocs" {
+    let tried = [
+        Level {
+            ms: false,
+            point: Point { level: 10, bytes: 10, distortion: 5.0 },
+            choice: [Choice { bits: 40, distortion: 2.0 }, Choice { bits: 40, distortion: 3.0 }],
+        },
+        Level {
+            ms: false,
+            point: Point { level: 11, bytes: 8, distortion: 8.0 },
+            choice: [Choice { bits: 32, distortion: 5.0 }, Choice { bits: 32, distortion: 3.0 }],
+        },
+        Level {
+            ms: false,
+            point: Point { level: 12, bytes: 6, distortion: 12.0 },
+            choice: [Choice { bits: 24, distortion: 6.0 }, Choice { bits: 24, distortion: 6.0 }],
+        },
+    ]
+    let pts: Vec<Point> = Vec.with_capacity(128)
+    let paths: Vec<[u64; 4]> = Vec.with_capacity(128)
+    paths.push([99; 4])
+    const_test_comb_into_zero_alloc(tried, 11, mut pts, mut paths)
+    assert paths[0][0] == 99
+    assert paths.len() == 1 + pts.len()
+    assert pts.len() >= 3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn const_test_comb_into_zero_alloc(tried: [Level], center: u64, mut pts: Vec<Point>, mut paths: Vec<[u64; 4]>) {
+    combinations_into(tried, center, mut pts, mut paths)
+}
+
+test "combinations heap fallback handles more than 128 points" {
+    let tried: Vec<Level> = []
+    for i in 0..135 {
+        let lvl = i % 40
+        let b = 140 - i
+        let d = (i + 1).to_f32()
+        tried.push(Level {
+            ms: false,
+            point: Point { level: lvl, bytes: b, distortion: d },
+            choice: [Choice { bits: b * 4, distortion: d * 0.5f32 }, Choice { bits: b * 4, distortion: d * 0.5f32 }],
+        })
+    }
+    let pts: Vec<Point> = []
+    let paths = combinations(tried.view_of(), 20, mut pts)
+    assert !pts.is_empty()
+    assert pts.len() == paths.len()
+    for i in 1..pts.len() {
+        assert pts[i - 1].bytes <= pts[i].bytes
+        assert pts[i].distortion < pts[i - 1].distortion
+    }
+}
+
+test "combinations near tie order matches stable insertion sort on four parts" {
+    // Three levels with diff(10) = 1, 1, 2; verify first two with diff 1 preserve input order.
+    let tried = [
+        Level {
+            ms: true,
+            point: Point { level: 11, bytes: 10, distortion: 10.0 },
+            choice: [
+                Choice { bits: 20, distortion: 1.0 },
+                Choice { bits: 20, distortion: 1.0 },
+                Choice { bits: 20, distortion: 4.0 },
+                Choice { bits: 20, distortion: 4.0 },
+            ],
+        },
+        Level {
+            ms: true,
+            point: Point { level: 9, bytes: 10, distortion: 10.0 },
+            choice: [
+                Choice { bits: 20, distortion: 1.0 },
+                Choice { bits: 20, distortion: 1.0 },
+                Choice { bits: 20, distortion: 4.0 },
+                Choice { bits: 20, distortion: 4.0 },
+            ],
+        },
+        Level {
+            ms: true,
+            point: Point { level: 12, bytes: 10, distortion: 10.0 },
+            choice: [
+                Choice { bits: 20, distortion: 4.0 },
+                Choice { bits: 20, distortion: 4.0 },
+                Choice { bits: 20, distortion: 1.0 },
+                Choice { bits: 20, distortion: 1.0 },
+            ],
+        },
+    ]
+    let pts: Vec<Point> = []
+    let paths = combinations(tried, 10, mut pts)
+    // Optimal point is 10 bytes, distortion 4.0: parts 0,1 from idx 0 (before idx 1), parts 2,3 from idx 2.
+    assert pts.len() == 1
+    assert pts[0].bytes == 10
+    assert pts[0].distortion == 4.0f32
+    assert pts[0].level == 11
+    assert paths[0][0] == 0
+    assert paths[0][1] == 0
+    assert paths[0][2] == 2
+    assert paths[0][3] == 2
+}
+
+test "large price lists retain the reference level when a pivot ties" {
+    let pts = Vec.with_capacity<Point>(34)
+    for i in 8..42 {
+        let cost = if i == 23 { 24u64 } else { i }
+        pts.push(Point { level: i, bytes: 41 - cost, distortion: cost.to_f32() })
+    }
+    const_prune_points(mut pts)
+    assert pts.len() == 33
+    assert pts[17].level == 24
+}
+
+test "tied combinations preserve the reference scalefactor path" {
+    // A 75-entry final expansion with repeated (bit count, distortion)
+    // pairs. The first path in each group survives the frontier pass.
+    let entries = [CombEntry {}; 75]
+    for i in 0..75 {
+        entries[i] = CombEntry { bits: (i * 7 + 5) % 11, distortion: 1.0, path: [i; 4] }
+    }
+    const_sort_comb_entries(mut entries)
+    let first = [70u64, 12, 9, 61, 3, 0, 74, 38, 57, 10, 18]
+    let group = 0u64
+    for entry in entries {
+        if entry.bits == group {
+            assert entry.path[0] == first[group]
+            group += 1
+        }
+    }
+    assert group == first.len()
+}

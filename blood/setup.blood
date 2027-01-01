@@ -1,0 +1,211 @@
+namespace velvet
+
+// Scalefactor bands follow coding order. A short block has three
+// consecutive windows of each frequency band.
+pub fn Layout.new(block: Block, rate: u64, shape: Shape) -> Layout {
+    let short = block == .Short
+    let nbands = if short { 39u64 } else { 22u64 }
+    let edges = [0u64; 40]
+    if short {
+        for b in 0..13 {
+            let width = SFB_SHORT[rate][b + 1] - SFB_SHORT[rate][b]
+            for w in 0..3 {
+                let i = 3 * b + w
+                edges[i + 1] = edges[i] + width
+            }
+        }
+    } else {
+        std.slice.copy_from(mut edges[0..23], SFB_LONG[rate])
+    }
+    let band_scale = [0.0f32; 39]
+    let band_power = [0.0f32; 39]
+    let band_loss_tilt = [0.0f32; 39]
+    let band_lift = [false; 39]
+    let hz = [44100.0f32, 48000.0, 32000.0][rate] / 1152.0
+    for b in 0..nbands {
+        let n = edges[b + 1] - edges[b]
+        let place = 2.0f32 * b.to_f32() / (nbands - 1).to_f32() - 1.0
+        band_scale[b] = p_pow(n.to_f32() / 16.0, shape.width)
+        band_power[b] = (shape.power + shape.power_tilt * place).clamp(0.2, 1.5)
+        band_loss_tilt[b] = shape.loss_tilt * place
+        band_lift[b] = !short && shape.lift > 0.0 && (edges[b] + edges[b + 1]).to_f32() * 0.5 * hz >= shape.lift_from
+    }
+    Layout { block, nbands, edges, band_scale, band_power, band_loss_tilt, band_lift }
+}
+
+priv fn cutoff_at(curve: [(f32, f32); 7], kbps: f32) -> f32 {
+    let i = 1u64
+    while i < 6 && curve[i].0 < kbps { i += 1 }
+    let a = curve[i - 1]
+    let b = curve[i]
+    a.1 + (b.1 - a.1) * ((kbps - a.0) / (b.0 - a.0)).clamp(0.0, 1.0)
+}
+
+priv fn lowpass(kbps: f32, channels: u64, vbr: bool, factor: f32) -> f32 {
+    // At low constant and average bitrates use a curve for the whole stream.
+    if !vbr && kbps <= 96.0 {
+        if channels == 2 {
+            return cutoff_at([
+                (32.0, 13800.0), (40.0, 14900.0), (48.0, 15100.0), (56.0, 15400.0),
+                (64.0, 18500.0), (80.0, 19000.0), (96.0, 20000.0),
+            ], kbps)
+        }
+        return cutoff_at([
+            (32.0, 15000.0), (40.0, 15500.0), (48.0, 15800.0), (56.0, 16000.0),
+            (64.0, 20000.0), (80.0, 20300.0), (96.0, 20500.0),
+        ], kbps)
+    }
+    // Otherwise use bits per channel and add 4 kHz per doubling above the curve.
+    let per_channel = kbps / channels.to_f32()
+    let cutoff = cutoff_at([
+        (16.0, 7200.0), (20.0, 11000.0), (24.0, 13800.0), (28.0, 14500.0),
+        (32.0, 15000.0), (40.0, 17500.0), (48.0, 19500.0),
+    ], per_channel)
+    (cutoff * factor + 4000.0 * p_log2(per_channel / 48.0).max(0.0)).min(20500.0)
+}
+
+
+priv fn make_pow43() -> [f32; 16384] {
+    let pow43 = [0.0f32; 16384]
+    for i in 0..POWERS { pow43[i] = pow(i.to_f64(), 4.0 / 3.0).to_f32() }
+    pow43
+}
+
+priv fn make_pow43_small() -> [f32; 16] {
+    let p = [0.0f32; 16]
+    for i in 0..16 { p[i] = pow(i.to_f64(), 4.0 / 3.0).to_f32() }
+    p
+}
+
+priv fn make_steps() -> [f32; 512] {
+    let step = [0.0f32; 512]
+    for i in 0..512 {
+        let e = i.to_f64() - 256.0
+        step[i] = exp2(e / 4.0).to_f32()
+    }
+    step
+}
+
+priv fn make_inverses() -> [f32; 512] {
+    let inverse = [0.0f32; 512]
+    for i in 0..512 {
+        let e = i.to_f64() - 256.0
+        inverse[i] = exp2(-3.0 * e / 16.0).to_f32()
+    }
+    inverse
+}
+
+priv const POW43_TABLE: [f32; 16384] = make_pow43()
+priv const POW43_SMALL: [f32; 16] = make_pow43_small()
+priv const STEP_TABLE: [f32; 512] = make_steps()
+priv const INVERSE_TABLE: [f32; 512] = make_inverses()
+
+pub fn Tables.new(kbps: f32, channels: u64, rate: f32, vbr: bool) -> Tables {
+    let s = Shape {}
+    let bits = kbps / channels.to_f32() * 1000.0 / rate
+    let doublings = p_log2(bits / 1.45)
+    let low = -doublings.min(0.0)
+    let high = doublings.max(0.0)
+    if s.lowpass == 0.0 {
+        s.lowpass = lowpass(kbps, channels, vbr, s.pass + s.pass_low * (-doublings).max(0.0))
+    }
+    s.loss *= p_exp2(low * s.scarce - high * s.plenty)
+    s.power = (s.power + low * s.power_low + high * s.power_high).clamp(0.2, 1.5)
+    s.width = (s.width + low * s.width_low + high * s.width_high).clamp(0.0, 1.5)
+    s.up = (s.up + high * s.up_high).min(0.5)
+    s.hush += low * s.hush_low + high * s.hush_high
+    s.fade += high * s.fade_high
+    s.surge = (s.surge + low * s.surge_low + high * s.surge_high).max(0.0)
+    let base = 0.0004f32 * p_pow(bits / 1.45, -s.ladder)
+
+    Tables { shape: s, base, packed: Packed.new(), step: STEP_TABLE, inverse: INVERSE_TABLE }
+}
+
+// Accumulate each band's energy and absolute magnitude in line order.
+// The signs are needed again only when writing the bitstream.
+pub fn Granule.new(x: [f32; 576], allowed: [f32], matter: [f32], side: bool, layout: Layout, tables: Tables) -> Granule {
+    let s = tables.shape
+    let g = Granule { layout }
+    let gi: u64 = 0
+    let s31 = std.simd.u32x8.splat(31)
+    while gi < 576 {
+        let v = std.simd.f32x8.load_slice(x, gi)
+        v.abs().store_slice(mut g.abs_x, gi)
+        let signs = v.to_bits() >> s31
+        g.neg[gi] = signs.lane(0).to_u8()
+        g.neg[gi + 1] = signs.lane(1).to_u8()
+        g.neg[gi + 2] = signs.lane(2).to_u8()
+        g.neg[gi + 3] = signs.lane(3).to_u8()
+        g.neg[gi + 4] = signs.lane(4).to_u8()
+        g.neg[gi + 5] = signs.lane(5).to_u8()
+        g.neg[gi + 6] = signs.lane(6).to_u8()
+        g.neg[gi + 7] = signs.lane(7).to_u8()
+        gi += 8
+    }
+    let peak = 1e-20f32
+    let ratio = [0.0f32; 39]
+    let total = 0.0f32
+    for b in 0..layout.nbands {
+        let start = layout.edges[b]
+        let end = layout.edges[b + 1]
+        let energy = 0.0f32
+        let max_x = 0.0f32
+        let sum = 0.0f32
+        for i in start..end {
+            let a = g.abs_x[i]
+            max_x = max_x.max(a)
+            energy += a * a
+            sum += a
+        }
+        g.energy[b] = energy
+        g.peak_x[b] = max_x
+        peak = peak.max(energy)
+        g.airy[b] = layout.band_lift[b] && energy > 1e-20 && sum * sum >= s.lift_even * (end - start).to_f32() * energy
+        ratio[b] = energy / allowed[b].max(1e-20)
+        total += ratio[b]
+    }
+    let mean = total / layout.nbands.to_f32() + 1.0
+    let side_loss = if side { s.loss_side } else { 0.0f32 }
+    let base_noise = if layout.block == .Short { s.brief } else { 0.0f32 }
+    // Weights are independent once the peak and mean are known. Load
+    // eight bands at a time, overlapping the last group for 22 or 39 bands.
+    let first = 0u64
+    while first < layout.nbands {
+        let b = std.num.min(first, layout.nbands - 8)
+        let energy = std.simd.f32x8.load_slice(g.energy, b)
+        let r = std.simd.f32x8.load_slice(ratio, b)
+        let level = fast_log2_pos_x8(std.simd.f32x8.max(energy / x8(peak), x8(1e-8)))
+        let noise = x8(base_noise) + x8(s.fade) * level
+        let loss = (std.simd.f32x8.load_slice(layout.band_loss_tilt, b) + x8(side_loss)) + x8(s.loss_fade) * level
+        let mix = std.simd.f32x8.load_slice(matter, b) * fast_exp2_x8(x8(s.mix) * fast_log2_x8((r + x8(1.0)) / x8(mean)))
+        let gate = x8(s.loss) * (r / (r + x8(s.gate)))
+        let inverse = x8(1.0) / std.simd.f32x8.max(std.simd.f32x8.load_slice(allowed, b), x8(1e-20))
+        let inverse_energy = std.simd.f32x8.select(energy > x8(1e-20), x8(1.0) / energy, x8(0.0))
+        let loss_weight = gate * fast_exp2_x8(loss)
+        let matter_weight = mix * fast_exp2_x8(noise)
+        for j in 0..8 {
+            g.weight[b + j] = Weight {
+                noise: inverse.lane(j)
+                energy: inverse_energy.lane(j)
+                scale: layout.band_scale[b + j]
+                loss: loss_weight.lane(j)
+                matter: matter_weight.lane(j)
+                power: layout.band_power[b + j]
+            }
+        }
+        first += 8
+    }
+    g
+}
+
+priv fn need(g: Granule) -> f32 {
+    let total = 0.0f32
+    for b in 0..g.layout.nbands {
+        let w = g.weight[b]
+        if w.energy > 0.0 {
+            let width = g.layout.edges[b + 1] - g.layout.edges[b]
+            total += width.to_f32() * fast_log2(1.0 + w.noise / w.energy)
+        }
+    }
+    total
+}

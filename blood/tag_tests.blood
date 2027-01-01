@@ -1,0 +1,24 @@
+namespace velvet
+
+test "last text frame wins with UTF-16 little-endian content" {
+    let tag = Tag {}
+    assert tag.bytes(0)?.is_empty()
+    tag.text("TIT2", "before")?
+    tag.text("TIT2", "é")?
+    let bytes = tag.bytes(0)?
+    assert std.slice.eq(bytes, b"ID3\x03\x00\x00\x00\x00\x00\x0fTIT2\x00\x00\x00\x05\x00\x00\x01\xff\xfe\xe9\x00")
+}
+
+test "chapter URLs and times" {
+    assert chapter_time("1:02:03.5")? == 3723500
+    assert (try chapter_time("1:2:3:4")).is_err()
+    assert is_chapter_link("https://example.com")
+    assert !is_chapter_link("a b:example")
+    assert !is_chapter_link("a_b:c")
+    let tag = Tag {}
+    read_chapters("\u{feff}1\u{2003}End <https://example.com/café>\n0 Start\n", mut tag)?
+    let bytes = tag.bytes(2000)?
+    assert bytes.len() == tag.bytes(0)?.len()
+    let tail = b"https://example.com/caf%C3%A9"
+    assert std.slice.eq(bytes[bytes.len()-tail.len()..bytes.len()], tail)
+}

@@ -1,0 +1,426 @@
+namespace velvet
+
+// What a listener can hear: block types, and the noise that each band may
+// have. A port of src/model.rs that gives the same bits. See spectrum.blood
+// for the layout of values by channel.
+
+priv const PSY_LONG: u64 = 2048
+priv const PSY_SHORT: u64 = 512
+// Samples that `short` and `granule` look at before the centre of a granule and from it on.
+pub const SHORT_BEFORE: u64 = 960
+pub const SHORT_AFTER: u64 = 512
+pub const LONG_BEFORE: u64 = 1024
+pub const LONG_AFTER: u64 = 1024
+// Values of a short window: at most 44 partitions in 4 channels.
+priv const PSY_ROW: u64 = 176
+
+// Three short windows: energies by partition (for `psy_pre_echo`) and, near
+// granules of short blocks, full masks. Value `c` of partition `j` of window
+// `w` is at 176 * w + lanes * j + c.
+@derive(Copy)
+pub struct Windows {
+    energy: [f32; 528]
+    mask: [f32; 528]
+    exact: bool
+    // Does the sound rise suddenly?
+    pub attack: bool
+}
+
+// Energies and allowed noise of a granule: L, R, M and S, by band.
+@derive(Copy)
+pub struct PsyGranule {
+    pub energy_long: [[f32; 22]; 4]
+    pub allowed_long: [[f32; 22]; 4]
+    pub energy_short: [[[f32; 3]; 13]; 4]
+    pub allowed_short: [[[f32; 3]; 13]; 4]
+    // Energy by the sensitivity of the ear, of the louder channel.
+    pub loud: f32
+}
+
+// Everything here depends on nearby samples only, so granules can be
+// analysed in any order, by any number of threads.
+pub struct Model {
+    p: Params
+    lanes: u64
+    pulse_protection: f32
+    long: Analyzer
+    short_windows: Analyzer
+    // Partition of the short analysis nearest to each long one.
+    long_to_short: Vec<u64>
+    unmask_long: Vec<f32>
+    unmask_short: Vec<f32>
+    trim_long: Vec<f32>
+    trim_short: Vec<f32>
+    loud_weight: Vec<f32>
+    pre_decay: f32
+    pre_limit: f32
+    short_post: f32
+    short_pre: f32
+    ms_cap: f32
+    side_cap: f32
+    attack_rise: f32
+    attack_floor: f32
+    pulse: f32
+}
+
+// What does depend on the past.
+@derive(Copy)
+pub struct PsyState {
+    block: Block
+    level: f32
+}
+
+pub fn PsyState.new() -> PsyState { PsyState { block: .Long, level: -30.0 } }
+
+// Threshold in quiet (dB SPL) at a frequency in kHz (Terhardt 1979).
+pub fn quiet_db(k: f32) -> f32 {
+    3.64 * p_pow(k, -0.8) - 6.5 * exp((-0.6 * (k - 3.3) * (k - 3.3)).to_f64()).to_f32() + 1e-3 * (k * k) * (k * k)
+}
+
+// Ear sensitivity as a power weight: the inverse of the threshold in quiet, limited.
+priv fn psy_sensitivity(f: f32) -> f32 {
+    let quiet = quiet_db(f.max(20.0) / 1000.0)
+    db(-(quiet + 5.0).clamp(0.0, 80.0))
+}
+
+priv fn psy_unmask(a: Analyzer, p: Params) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for q in a.parts {
+        let x = (q.z / p.bmld_end).clamp(0.0, 1.0)
+        out.push(db(-p.bmld * 0.5 * (1.0 + cos(FFT_PI * x.to_f64()).to_f32())))
+    }
+    psy_repeat(out, 4, 1.0)
+}
+
+// The trim of S, beside ones for the other channels.
+priv fn psy_side_trim(a: Analyzer, p: Params) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for q in a.parts {
+        for _ in 0..3 { out.push(1.0) }
+        out.push(db(p.side_trim_lo + (p.side_trim_hi - p.side_trim_lo) * ((q.z - 10.0) / 8.0).clamp(0.0, 1.0)))
+    }
+    while out.len() % 8 != 0 { out.push(1.0) }
+    out
+}
+
+// `rate`: index of the sample rate; `kbps`: bitrate of all channels.
+pub fn Model.new(rate: u64, hz: f32, channels: u64, kbps: f32, abr: bool) -> Model {
+    // bits per sample, against those of 128 kbps in stereo at 44.1 kHz
+    let p = Params.at(p_log2(kbps * 1000.0 / (channels.to_f32() * hz * 1.45)))
+    let lanes: u64 = if channels == 2 { 4 } else { 1 }
+    let long = Analyzer.new(PSY_LONG, p.long_window.to_u64(), 0.33, hz, SFB_LONG[rate], 576, p, lanes)
+    let short = Analyzer.new(PSY_SHORT, SHORT_WINDOW, 0.7, hz, SFB_SHORT[rate], 192, p, lanes)
+    assert short.parts.len() * 4 <= PSY_ROW
+    let long_to_short: Vec<u64> = []
+    for q in long.parts {
+        let best: u64 = 0
+        for j in 1..short.parts.len() {
+            if (short.parts[j].z - q.z).abs() < (short.parts[best].z - q.z).abs() { best = j }
+        }
+        long_to_short.push(best)
+    }
+    let bin = hz / PSY_LONG.to_f32()
+    // a sine at full scale has a power of 32768^2 in the peak bin and half of that again beside it
+    let loud_weight: Vec<f32> = []
+    for k in 0..PSY_LONG / 2 + 1 { loud_weight.push(psy_sensitivity(k.to_f32() * bin) / (1.5 * 32768.0 * 32768.0)) }
+    // A tighter threshold can starve quieter bands at low rates and perturb ABR allocation.
+    // Fade in only as the nominal budget approaches 128 kbps stereo at 44.1 kHz.
+    let bits = kbps * 1000.0 / (channels.to_f32() * hz)
+    Model {
+        p
+        lanes
+        pulse_protection: if abr { 0.0 } else { ((bits - 1.25) / 0.20).clamp(0.0, 1.0) }
+        unmask_long: psy_unmask(long, p)
+        unmask_short: psy_unmask(short, p)
+        trim_long: psy_side_trim(long, p)
+        trim_short: psy_side_trim(short, p)
+        long
+        short_windows: short
+        long_to_short
+        loud_weight
+        pre_decay: db(-p.post_decay)
+        pre_limit: db(-p.pre_limit)
+        short_post: db(-p.short_post)
+        short_pre: db(-p.short_pre)
+        ms_cap: db(p.ms_cap)
+        side_cap: db(p.side_cap)
+        attack_rise: db(p.attack_rise)
+        attack_floor: db(p.attack_floor) * 32768.0 * 32768.0
+        pulse: db(p.pulse)
+    }
+}
+
+// Is there a sudden rise in the granule around `centre`?
+@inline(never) @overflow(wrap)
+priv fn psy_attack(m: Model, x: [f32], centre: u64) -> bool {
+    // Nine steps of 64 samples make up the granule, and nine come before it.
+    let first = centre - 288 - 576
+    let e = [0.0f32; 18]
+    let two = x8(2.0)
+    for i in 0..18 {
+        let y = x[first + 64 * i - 2..first + 64 * i + 64]
+        let acc = x4(0.0)
+        let k: u64 = 0
+        while k < 64 {
+            let a = std.simd.f32x8.load_slice(y, k)
+            let b = std.simd.f32x8.load_slice(y, k + 1)
+            let c = std.simd.f32x8.load_slice(y, k + 2)
+            let d = a - two * b + c
+            let v = d * d
+            acc = acc + std.simd.f32x4.from_array([v.lane(0), v.lane(1), v.lane(2), v.lane(3)])
+            acc = acc + std.simd.f32x4.from_array([v.lane(4), v.lane(5), v.lane(6), v.lane(7)])
+            k += 8
+        }
+        e[i] = (acc.lane(0) + acc.lane(1) + acc.lane(2) + acc.lane(3)) * 16777216.0
+    }
+    // pulses so close together that none of them rises from silence
+    let sum = 0.0f32
+    for v in e { sum += v }
+    let mean = sum / 18.0
+    let logs = 0.0f32
+    for v in e { logs += fast_log2(v + 1e-3 * mean + 1e-9) }
+    if mean > m.attack_floor && mean > m.pulse * fast_exp2(logs / 18.0) { return true }
+    for i in 9..18 {
+        let past = 0.0f32
+        for k in i - 9..i { past += e[k] }
+        // the last few blocks count on their own too: a rise that is already under way is no attack
+        let recent = (e[i - 2] + e[i - 1]) * 0.5
+        if e[i] > m.attack_rise * (past / 9.0).max(recent).max(m.attack_floor / m.attack_rise) { return true }
+    }
+    false
+}
+
+// Does a granule contain an attack or pulse? The samples start
+// `SHORT_BEFORE` before its centre; `r` is empty in mono.
+pub fn Model.detect_attack(m: Model, l: [f32], r: [f32]) -> bool {
+    let centre = SHORT_BEFORE + m.p.attack_shift.to_u64()
+    psy_attack(m, l, centre) || (r.len() > 0 && psy_attack(m, r, centre))
+}
+
+// The short windows of a granule. The samples start `SHORT_BEFORE` before
+// its centre, in the range -1 to 1. Full masks only if `exact_mask`.
+pub fn Model.short(m: Model, l: [f32], r: [f32], exact_mask: bool, attack: bool) -> Windows {
+    let out = Windows { energy: [0.0; 528], mask: [0.0; 528], exact: exact_mask, attack }
+    let work = ShortWork {}
+    for w in 0..3 {
+        let row = PSY_ROW * w
+        m.short_windows.power_short(l, r, SHORT_BEFORE + 192 * w - 192, mut work.buf)
+        m.short_windows.energy(m.short_windows.spectrum(work.buf), mut out.energy[row..row + PSY_ROW])
+        if exact_mask { m.short_windows.mask(m.p, mut work.buf, mut out.mask[row..row + PSY_ROW]) }
+    }
+    out
+}
+
+// Noise spreads evenly over a long window. Where a part of the window masks
+// less than the average, also after forward masking from what came before,
+// the threshold drops.
+@inline(never) @overflow(wrap)
+priv fn psy_pre_echo(m: Model, near: [Windows], mut threshold: [f32]) {
+    let e0: [f32] = near[0].energy[176..352]
+    let e1: [f32] = near[0].energy[352..528]
+    let e2: [f32] = near[1].energy[0..176]
+    let e3: [f32] = near[1].energy[176..352]
+    let e4: [f32] = near[1].energy[352..528]
+    let e5: [f32] = near[2].energy[0..176]
+    let drop = [1.0f32; 176]
+    let decay = x8(m.pre_decay)
+    let i: u64 = 0
+    while i < m.short_windows.parts.len() * m.lanes {
+        let v1 = std.simd.f32x8.load_slice(e1, i)
+        let v2 = std.simd.f32x8.load_slice(e2, i)
+        let v3 = std.simd.f32x8.load_slice(e3, i)
+        let v4 = std.simd.f32x8.load_slice(e4, i)
+        let v5 = std.simd.f32x8.load_slice(e5, i)
+        let h1 = std.simd.f32x8.max(v1, std.simd.f32x8.load_slice(e0, i) * decay)
+        let h2 = std.simd.f32x8.max(v2, h1 * decay)
+        let h3 = std.simd.f32x8.max(v3, h2 * decay)
+        let h4 = std.simd.f32x8.max(v4, h3 * decay)
+        let h5 = std.simd.f32x8.max(v5, h4 * decay)
+        let least = std.simd.f32x8.min(std.simd.f32x8.min(std.simd.f32x8.min(std.simd.f32x8.min(h1, h2), h3), h4), h5)
+        let sum = v1 + v2 + v3 + v4 + v5
+        let x = clamp_x8(least / std.simd.f32x8.max(x8(0.2) * sum, x8(1e-12)), 1e-6, 1.0)
+        let d = std.simd.f32x8.max(fast_exp2_x8(x8(m.p.pre_strength) * fast_log2_x8(x)), x8(m.pre_limit))
+        std.simd.f32x8.store_slice(d, mut drop, i)
+        i += 8
+    }
+    if m.lanes == 1 {
+        for k in 0..m.long_to_short.len() { threshold[k] *= drop[m.long_to_short[k]] }
+    } else {
+        for k in 0..m.long_to_short.len() {
+            let d = std.simd.f32x4.load_slice(drop, 4 * m.long_to_short[k])
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(threshold, 4 * k) * d, mut threshold, 4 * k)
+        }
+    }
+}
+
+// Noise in M or S reaches both ears. At low frequencies the ear hears noise
+// whose interaural phase differs from that of the masker, so M masks noise in
+// S less there, and the other way round.
+@inline(never) @overflow(wrap)
+priv fn psy_stereo(mut t: [f32], unmask: [f32], trim: [f32], cap: f32, side_cap: f32) {
+    let side = std.simd.f32x8.from_array([1.0, 1.0, 1.0, side_cap, 1.0, 1.0, 1.0, side_cap])
+    let sides = std.simd.f32x8.from_array([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]) > x8(0.5)
+    let i: u64 = 0
+    while i + 8 <= unmask.len() {
+        let v = std.simd.f32x8.load_slice(t, i)
+        let other = std.simd.f32x8.from_array([v.lane(1), v.lane(0), v.lane(3), v.lane(2), v.lane(5), v.lane(4), v.lane(7), v.lane(6)])
+        let low = std.simd.f32x8.min(v, other)
+        let least = std.simd.f32x8.from_array([low.lane(0), low.lane(0), low.lane(0), low.lane(0), low.lane(4), low.lane(4), low.lane(4), low.lane(4)]) * x8(cap)
+        let both = std.simd.f32x8.max(v, other * std.simd.f32x8.load_slice(unmask, i))
+        let y = std.simd.f32x8.min(both, least * side) * std.simd.f32x8.load_slice(trim, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(sides, y, v), mut t, i)
+        i += 8
+    }
+}
+
+@derive(Copy)
+priv struct PulseGaps {
+    depth: f32
+    rise: [f32; 3]
+}
+
+// Depth of a dip surrounded by louder sound, and rises into the three short
+// windows. Only used for short blocks. Nine hops fit inside the samples of
+// the long analysis.
+@overflow(wrap)
+priv fn psy_pulse_gaps(l: [f32], r: [f32]) -> PulseGaps {
+    let energy = [1e-7f32; 9]
+    for ch in 0..2 {
+        if ch == 1 && r.len() == 0 { break }
+        let x: [f32] = if ch == 0 { l } else { r }
+        for w in 0..9 {
+            // First differences downweight sustained bass. Pool the two channels.
+            // Each 128-sample slice is centred 12 samples after its short window centre.
+            let from = LONG_BEFORE - 4 * 192 + 192 * w + 12 - 64
+            let sum = x4(0.0)
+            let k: u64 = 0
+            while k < 128 {
+                let d = std.simd.f32x4.load_slice(x, from + k) - std.simd.f32x4.load_slice(x, from + k - 1)
+                sum = sum + d * d
+                k += 4
+            }
+            energy[w] += sum.lane(0) + sum.lane(1) + sum.lane(2) + sum.lane(3)
+        }
+    }
+    // A lone onset from silence is not a gap. The quieter of the two peaks limits protection.
+    let deepest = 1.0f32
+    for i in 1..8 {
+        let before = 0.0f32
+        for k in 0..i { before = before.max(energy[k]) }
+        let after = 0.0f32
+        for k in i + 1..9 { after = after.max(energy[k]) }
+        deepest = deepest.max(before.min(after) / energy[i])
+    }
+    let rise = [0.0f32; 3]
+    for w in 0..3 { rise[w] = (fast_log2(energy[w + 3] / energy[w + 2]) * 3.0103 - 10.0).clamp(0.0, 24.0) }
+    PulseGaps { depth: ((fast_log2(deepest) * 3.0103 - 14.0) / 12.0).clamp(0.0, 1.0), rise }
+}
+
+// Window `k`, counted from the first of the granule before, of three granules.
+@inline(always) @overflow(wrap)
+priv fn psy_window(near: [Windows], k: u64, i: u64) -> simd<f32, 8> {
+    let at = PSY_ROW * (k % 3) + i
+    if near[k / 3].exact {
+        std.simd.f32x8.load_slice(near[k / 3].mask, at)
+    } else {
+        std.simd.f32x8.load_slice(near[k / 3].energy, at)
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn psy_short_bands(m: Model, l: [f32], r: [f32], near: [Windows], mut g: PsyGranule) {
+    let cells = m.short_windows.parts.len() * m.lanes
+    let gaps = if m.pulse_protection > 0.0 { psy_pulse_gaps(l, r) } else { PulseGaps { depth: 0.0, rise: [0.0; 3] } }
+    let depth = gaps.depth * m.pulse_protection
+    let strength = x8(m.p.short_strength + 0.06 * depth)
+    let post = x8(m.short_post)
+    let pre = x8(m.short_pre)
+    let work = ShortWork {}
+    let t = [0.0f32; 176]
+    let energy = [0.0f32; 88]
+    let allowed = [0.0f32; 88]
+    for w in 0..3 {
+        // Reduce the noise budget by at most 2.88 dB at a steep onset following a gap.
+        let factor = if depth > 0.0 && gaps.rise[w] > 0.0 { db(-0.12 * depth * gaps.rise[w]) } else { 1.0 }
+        m.short_windows.power_short(l, r, LONG_BEFORE + 192 * w - 192, mut work.buf)
+        let i: u64 = 0
+        while i < cells {
+            // what came before masks for a while, and what comes next for a moment
+            let held = psy_window(near, 0, i)
+            for k in 1..w + 3 { held = std.simd.f32x8.max(psy_window(near, k, i), held * post) }
+            let last = psy_window(near, w + 2, i)
+            let own = psy_window(near, w + 3, i)
+            let next = psy_window(near, w + 4, i)
+            let v = std.simd.f32x8.max(std.simd.f32x8.max(own, held * post), next * pre)
+            // its noise reaches into the windows beside it, where less may be allowed
+            let least = std.simd.f32x8.min(
+                std.simd.f32x8.max(last, held * post * post),
+                std.simd.f32x8.max(next, own * post),
+            )
+            let x = clamp_x8(least / std.simd.f32x8.max(v, x8(1e-12)), 1e-4, 1.0)
+            std.simd.f32x8.store_slice(x8(factor) * v * fast_exp2_x8(strength * fast_log2_x8(x)), mut t, i)
+            i += 8
+        }
+        if m.lanes == 4 { psy_stereo(mut t, m.unmask_short, m.trim_short, m.ms_cap, m.side_cap) }
+        m.short_windows.to_bands(m.short_windows.spectrum(work.buf), t, m.p, mut energy, mut allowed)
+        for ch in 0..m.lanes {
+            for b in 0..13 {
+                g.energy_short[ch][b][w] = energy[m.lanes * b + ch]
+                g.allowed_short[ch][b][w] = allowed[m.lanes * b + ch]
+            }
+        }
+    }
+}
+
+// Energies and thresholds of a granule. The samples start `LONG_BEFORE`
+// before its centre; `near`: the short windows of the granule before it, of
+// itself, and of the one after it.
+pub fn Model.granule(m: Model, l: [f32], r: [f32], near: [Windows], need_short: bool) -> PsyGranule {
+    assert near.len() == 3
+    let work = LongWork {}
+    let t = [0.0f32; 384]
+    let energy = [0.0f32; 88]
+    let allowed = [0.0f32; 88]
+    let loud = m.long.power_long(l, r, LONG_BEFORE, m.loud_weight, mut work.buf)
+    m.long.mask(m.p, mut work.buf, mut t)
+    psy_pre_echo(m, near, mut t)
+    if m.lanes == 4 { psy_stereo(mut t, m.unmask_long, m.trim_long, m.ms_cap, m.side_cap) }
+    m.long.to_bands(m.long.spectrum(work.buf), t, m.p, mut energy, mut allowed)
+    let g = PsyGranule {
+        energy_long: [[0.0; 22]; 4]
+        allowed_long: [[0.0; 22]; 4]
+        energy_short: [[[0.0; 3]; 13]; 4]
+        allowed_short: [[[0.0; 3]; 13]; 4]
+        loud
+    }
+    for ch in 0..m.lanes {
+        for b in 0..22 {
+            g.energy_long[ch][b] = energy[m.lanes * b + ch]
+            g.allowed_long[ch][b] = allowed[m.lanes * b + ch]
+        }
+    }
+    if need_short { psy_short_bands(m, l, r, near, mut g) }
+    g
+}
+
+// Block type of the next granule; `now` and `next`: attacks in it and in the one after it.
+pub fn Model.block(m: Model, mut s: PsyState, now: bool, next: bool) -> Block {
+    let short = s.block is .Short
+    s.block = if s.block is .Start || now || (short && next) {
+        .Short
+    } else if short {
+        .Stop
+    } else if next {
+        .Start
+    } else {
+        .Long
+    }
+    s.block
+}
+
+// Factor on the threshold in quiet for the next frame, which drops in quiet passages.
+pub fn Model.quiet(m: Model, mut s: PsyState, loud: f32) -> f32 {
+    let level = 3.0103 * p_log2(loud.max(1e-10))
+    s.level = level.max(s.level - m.p.quiet_release).max(-60.0)
+    db(((s.level - m.p.quiet_level) * m.p.quiet_slope).min(0.0)).max(1e-4)
+}

@@ -1,0 +1,50 @@
+namespace velvet
+
+test "resampling retains phase across tiles and removes frequencies above Nyquist" {
+    let below = Vec.with_capacity<f32>(35003)
+    let above = Vec.with_capacity<f32>(35003)
+    for i in 0..35003 {
+        let t = 2.0 * std.f64.PI * i.to_f64() / 96000.0
+        below.push((0.5 * sin(997.0 * t)).to_f32())
+        above.push((0.5 * sin(23000.0 * t)).to_f32())
+    }
+    let output = resample([move below, move above], 96000, 44100)
+    let n = (35003u64 * 44100 + 95999) / 96000
+    assert output[0].len() == n && output[1].len() == n
+    for i in 200..n - 200 {
+        let x = 0.5 * sin(2.0 * std.f64.PI * 997.0 * i.to_f64() / 44100.0)
+        assert (output[0][i] - x.to_f32()).abs() < 3e-5
+        assert output[1][i].abs() < 3e-5
+    }
+}
+
+test "resampling pads short input and clips before filtering" {
+    let empty = Vec.new<f32>()
+    let silence = resample([move empty], 8000, 32000)
+    assert silence[0].is_empty()
+    let a: Vec<f32> = [std.f32.INFINITY, 1.5, -2.0, std.f32.NAN]
+    let b: Vec<f32> = [0.0, 1.0, -1.0, 0.0]
+    let output = resample([move a, move b], 8000, 32000)
+    assert output[0].len() == 16
+    assert output[0] == output[1]
+}
+
+test "resampling is independent of input boundaries and flushes the tail" {
+    let clip = Vec.with_capacity<f32>(35003)
+    for i in 0..35003 { clip.push((i % 997).to_f32() / 499.0 - 1.0) }
+    let pcm = [move clip]
+    for rates in [(44100u32, 48000u32), (192000, 44100), (8000, 32000)] {
+        let whole = resample(pcm, rates.0, rates.1)
+        let r = Resampler.new(rates.0, rates.1, 1)
+        let out = [Vec.new<f32>()]
+        let start = 0u64
+        for end in [1u64, 2, 7, 82, 576, 1153, 20001, 35003] {
+            r.feed(pcm[0], [], 1, start, end, false, mut out)
+            let ready = end.saturating_sub(r.half)
+            assert out[0].len() == (ready * r.up + r.down - 1) / r.down
+            start = end
+        }
+        r.feed([], [], 1, 0, 0, true, mut out)
+        assert out[0] == whole[0]
+    }
+}

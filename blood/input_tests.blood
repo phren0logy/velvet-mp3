@@ -1,0 +1,61 @@
+namespace velvet
+
+test "WAVE reads complete stereo sample pairs and mixes without rounding to integer" {
+    let wav = b"RIFF\x2c\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x44\xac\x00\x00\x10\xb1\x02\x00\x04\x00\x10\x00data\x08\x00\x00\x00\x00\x80\xff\x7f\x40\x00\xc0\xff"
+    let a = read_audio(wav, false)?
+    assert a.rate == 44100 && a.channels.len() == 2
+    assert a.channels[0][0] == -1.0 && a.channels[1][1] == -64.0 / 32768.0
+    let m = read_audio(wav, true)?
+    assert m.channels.len() == 1 && m.channels[0][0] == -1.0 / 65536.0
+    assert m.channels[0][1] == 0.0
+}
+
+test "AIFF can present its samples before the format" {
+    let bytes = b"FORM\x00\x00\x00:AIFFSSND\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00\x00\x7f\xffCOMM\x00\x00\x00\x12\x00\x01\x00\x00\x00\x03\x00\x10@\x0e\xacD\x00\x00\x00\x00\x00\x00"
+    let audio = read_audio(bytes, false)?
+    assert audio.rate == 44100 && audio.channels.len() == 1
+    assert audio.channels[0].len() == 3
+    assert audio.channels[0][0] == -1.0 && audio.channels[0][2] == 32767.0 / 32768.0
+}
+
+test "FLAC verifies the CRC and the sample count" {
+    let bytes = b"fLaC\x80\x00\x00\x22\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0a\xc4@\xf0\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xf8`\x00\x00\x02\xe4\x02\x80\x00\x00\x00\x7f\xff\xf7\x06"
+    let audio = read_audio(bytes, false)?
+    assert audio.rate == 44100 && audio.channels.len() == 1
+    assert audio.channels[0].len() == 3
+    assert audio.channels[0][0] == -1.0 && audio.channels[0][2] == 32767.0 / 32768.0
+    for end in 0..bytes.len() {
+        assert (try read_audio(bytes[0..end], false)).is_err()
+    }
+    bytes[bytes.len() - 1] ^= 1
+    assert (try read_audio(bytes, false)).is_err()
+}
+
+test "RF64 pipe skips metadata and stops at the first sample" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(b"ID3\x03\x00\x00\x00\x00\x00\x03abcRF64\xff\xff\xff\xffWAVE")
+        std.sys.Stdio.Capture.feed(b"ds64\x1c\x00\x00\x00\x56\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        std.sys.Stdio.Capture.feed(b"JUNK\x01\x00\x00\x00x\x00fmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00")
+        std.sys.Stdio.Capture.feed(b"data\xff\xff\xff\xff\x00\x80\xff\x7f")
+        let prefix = stdin_signature()?
+        let (fmt, length) = stdin_wav(move prefix)?
+        assert length == .Some(4) && fmt.rate == 44100 && fmt.count == 1
+        let raw = std.bytes.Bytes.new()
+        assert !read_stdin_to(mut raw, 8)?
+        assert std.slice.eq(raw, b"\x00\x80\xff\x7f")
+    }
+}
+
+test "stereo s16 vector lanes and scalar tail agree" {
+    let fmt = PcmFormat { count: 2, width: 2, rate: 44100 }
+    let bytes = b"\x00\x80\xff\x7f\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\xfc\xfd\xfe\xff\xff\x00\x00\xff\x7f\x00\x80\x00\x00\x80\x00\x80\xff\xff\x01\x00"
+    let stereo = fmt.decode(bytes, .None, false)?
+    let mono = fmt.decode(bytes, .None, true)?
+    assert mono.channels[0].len() == 9
+    for i in 0..9 {
+        let l = std.bytes.load_u16_le(bytes, i * 4).to_i16().to_f32() / 32768.0
+        let r = std.bytes.load_u16_le(bytes, i * 4 + 2).to_i16().to_f32() / 32768.0
+        assert stereo.channels[0][i] == l && stereo.channels[1][i] == r
+        assert mono.channels[0][i] == 0.5 * (l + r)
+    }
+}

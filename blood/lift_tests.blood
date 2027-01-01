@@ -1,0 +1,66 @@
+namespace velvet
+
+// Reference values from the portable Rust quantizer. Leaving off the last
+// line also exercises the partial quad after the lowpass.
+test "treble lift matches the measured curve and finished granule" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let layout = Layout.new(.Long, 0, t.shape)
+    let seed = 5u32
+    let x = [0.0f32; 576]
+    for i in 0..575 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        x[i] = ((seed >> 16).to_f32() / 65536.0 - 0.5) * 0.9
+    }
+    let allowed = [0.0f32; 39]
+    for b in 0..layout.nbands {
+        for i in layout.edges[b]..layout.edges[b + 1] { allowed[b] += x[i] * x[i] }
+        allowed[b] *= 0.38
+    }
+    let g = Granule.new(x, allowed, [1.0f32; 39], false, layout, t)
+    measure(mut g, t, 0.0001, .None, .None)
+    assert g.airy[18] && g.curves[18].r[62] == 35.0
+    assert g.curves[18].d[62].to_bits() == 1080699257
+    let state = [(0.0f32, 0.0f32); 39]
+    let d = [0.0f32; 39]
+    let c = Choice { gain: 210 }
+    finish_quant(g, t, mut c, 0.004, true, mut state, mut d)
+    assert c.bits == 241 && c.distortion.to_bits() == 1116157698
+    assert state[18].0.to_bits() == 1081314284 && state[18].1 == 3.0
+    for i in layout.edges[18]..layout.edges[19] {
+        let expected = if i == 238 || i == 247 || i == 270 { 1u16 } else { 0u16 }
+        assert c.ix[i] == expected
+    }
+    // At a finer step the last pass can save bits by trimming ones.
+    c.gain = 208
+    finish_quant(g, t, mut c, 0.004, true, mut state, mut d)
+    assert c.bits == 519 && c.distortion.to_bits() == 1110960671
+    assert state[18].0.to_bits() == 1077266227 && d[18].to_bits() == 1078429832
+    measure(mut g, t, 0.0001, .Some(0.004), .None)
+    assert g.curves[21].r[62] == 78.55559 && g.curves[21].d[62].to_bits() == 1093195454
+}
+
+test "final lift respects quad boundaries, table costs and tied magnitudes" {
+    let t = Tables.new(128.0, 2, 44100.0, false)
+    let g = Granule { layout: Layout.new(.Long, 0, t.shape) }
+    let b = 18u64
+    g.airy[b] = true
+    g.weight[b] = Weight { energy: 1.0, loss: 1.0, scale: 1.0, power: 1.0 }
+    g.energy[b] = 1.0
+    g.abs_x[238] = 0.375
+    g.abs_x[239] = 0.375
+    g.abs_x[240] = 0.45
+    for table in 0..2 {
+        let c = Choice { gain: 210 }
+        c.ix[236] = 1
+        let coding = Coding { big_values: 118, quads: 1, quad_table: table.to_u8(), bits: 5 }
+        let state = [(0.0f32, 0.0f32); 39]
+        state[b] = (1.0, 0.0)
+        let d = [0.0f32; 39]
+        d[b] = 1.0
+        let delta = lift_end(g, t, mut c, 0.01, mut coding, mut state, mut d)
+        assert delta == -1.0 && d[b] == 0.0
+        assert state[b].0 == 1.25 && state[b].1 == 1.0
+        assert c.ix[238] == 1 && c.ix[239] == 0 && c.ix[240] == 0
+        assert coding.bits == 7 - table
+    }
+}

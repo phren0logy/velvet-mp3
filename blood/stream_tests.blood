@@ -1,0 +1,46 @@
+namespace velvet
+
+test "live interleaved pushes preserve resampling phase and the seek header" {
+    provide { std.tasks.PoolTasks } {
+        let pcm = same_test_signal(58031, 2)
+        let settings = Settings { mode: .Cbr(80), live: true, threads: 3, output_rate: .Some(44100) }
+        let expected = encode(pcm, 22050, settings)?
+        let e = Encoder.new(22050, 2, settings)?
+        let out: Vec<u8> = [42]
+        assert (try e.push_interleaved([0.0], mut out)).is_err()
+        assert (try e.push([[0.0], []], mut out)).is_err()
+        assert out.len() == 1
+        let pair = Vec.with_capacity<f32>(2 * 997)
+        let pos = 0u64
+        while pos < pcm[0].len() {
+            let end = std.num.min(pos + 997, pcm[0].len())
+            pair.clear()
+            for i in pos..end {
+                pair.push(pcm[0][i])
+                pair.push(pcm[1][i])
+            }
+            e.push_interleaved(pair, mut out)?
+            pos = end
+        }
+        assert out.len() > 5000
+        let done = e.finish(mut out)
+        let size = out.len()
+        let again = e.finish(mut out)
+        assert out.len() == size && done.stats.frames == again.stats.frames
+        assert std.slice.eq(done.header, again.header)
+        assert (try e.push_interleaved([], mut out)).is_err()
+        out.copy_from_slice(1, done.header, 0, done.header.len())
+        assert out[0] == 42 && std.slice.eq(out[1..out.len()], expected)
+    }
+}
+
+test "invalid settings fail before starting a stream" {
+    provide { std.tasks.PoolTasks } {
+        assert (try Encoder.new(44100, 3, Settings {})).is_err()
+        assert (try Encoder.new(12345, 1, Settings {})).is_err()
+        assert (try Encoder.new(44100, 1, Settings { mode: .Vbr(10.0) })).is_err()
+        assert (try Encoder.new(44100, 1, Settings { mode: .Cbr(129) })).is_err()
+        assert (try Encoder.new(44100, 1, Settings { mode: .Abr(31) })).is_err()
+        assert (try Encoder.new(44100, 1, Settings { output_rate: .Some(22050) })).is_err()
+    }
+}
